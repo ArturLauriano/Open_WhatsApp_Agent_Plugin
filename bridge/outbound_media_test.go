@@ -1,6 +1,8 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"crypto/sha256"
 	"fmt"
 	"go.mau.fi/whatsmeow"
@@ -9,6 +11,68 @@ import (
 	"strings"
 	"testing"
 )
+
+func zipDocumentFixture(t *testing.T, members ...string) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	w := zip.NewWriter(&b)
+	for _, member := range members {
+		f, err := w.Create(member)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = f.Write([]byte("<test/>")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func TestApprovedDocumentFormats(t *testing.T) {
+	const generic = "application/octet-stream"
+	types := "[Content_Types].xml"
+	zipFile := zipDocumentFixture(t, types, "ppt/presentation.xml")
+	for _, tc := range []struct {
+		name string
+		data []byte
+		mime string
+	}{
+		{"Slides.PPTX", zipFile, "application/vnd.openxmlformats-officedocument.presentationml.presentation"},
+		{"Legacy.ppt", []byte{0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0}, "application/vnd.ms-powerpoint"},
+		{"Text.docx", zipDocumentFixture(t, types, "word/document.xml"), "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+		{"Report.xlsx", zipDocumentFixture(t, types, "xl/workbook.xml"), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+		{"Arbitrary.unknown", []byte{0, 53, 42, 0}, generic},
+		{"UnknownWithoutExtension", []byte("custom fixture"), generic},
+		{"Archive.zip", zipFile, generic},
+		{"Wrong.pptx", zipDocumentFixture(t, types, "word/document.xml"), generic},
+		{"MissingTypes.pptx", zipDocumentFixture(t, "ppt/presentation.xml"), generic},
+		{"Broken.pptx", []byte{'P', 'K', 3, 4, 1, 1, 1}, generic},
+		{"Disguised.pptx", []byte("%PDF-1.7\nfixture"), "application/pdf"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := t.TempDir()
+			staging := filepath.Join(state, "outbound-staging")
+			if err := os.Mkdir(staging, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(staging, tc.name), tc.data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			a := &approvedAttachment{Name: tc.name, Mode: "document", SHA256: fmt.Sprintf("%x", sha256.Sum256(tc.data))}
+			m, err := readApprovedAttachment(state, a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := m.payload(whatsmeow.UploadResponse{FileLength: uint64(len(tc.data))}, "fixture").GetDocumentMessage()
+			if d.GetMimetype() != tc.mime || d.GetFileName() != tc.name || d.GetCaption() != "fixture" || d.GetFileLength() != uint64(len(tc.data)) || !bytes.Equal(m.bytes, tc.data) {
+				t.Fatalf("document changed or MIME mismatch: got %q, want %q", d.GetMimetype(), tc.mime)
+			}
+		})
+	}
+}
 
 func TestApprovedMediaBytesBinding(t *testing.T) {
 	state := t.TempDir()

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -87,10 +89,63 @@ func readApprovedAttachment(state string, a *approvedAttachment) (*outboundMedia
 	if a.Mode == "photo" && mime != "image/jpeg" && mime != "image/png" && mime != "image/webp" {
 		return nil, errors.New("photo must be JPEG, PNG or WebP; use document mode for other file types; nothing sent")
 	}
-	if a.Mode == "document" && mime != "application/pdf" && mime != "image/jpeg" && mime != "image/png" && mime != "image/webp" {
-		mime = "application/octet-stream"
+	if a.Mode == "document" {
+		mime = outboundDocumentMIME(a.Name, b, mime)
 	}
 	return &outboundMedia{name: a.Name, mode: a.Mode, MIME: mime, bytes: b}, nil
+}
+
+// Documents are transmitted as opaque bytes. MIME labels help the recipient's
+// app open common Office files; unrecognized files still work as documents.
+func outboundDocumentMIME(name string, payload []byte, detected string) string {
+	switch detected {
+	case "application/pdf", "image/jpeg", "image/png", "image/webp":
+		return detected
+	}
+	ext := strings.ToLower(filepath.Ext(name))
+	if detected == "application/zip" {
+		member, mime := officeZIPFormat(ext)
+		if member != "" {
+			if zr, err := zip.NewReader(bytes.NewReader(payload), int64(len(payload))); err == nil {
+				var hasTypes, hasDocument bool
+				for _, f := range zr.File {
+					if !f.Mode().IsRegular() {
+						continue
+					}
+					hasTypes = hasTypes || f.Name == "[Content_Types].xml"
+					hasDocument = hasDocument || f.Name == member
+					if hasTypes && hasDocument {
+						return mime
+					}
+				}
+			}
+		}
+	}
+	// Legacy Office documents use the Compound File Binary container.
+	if bytes.HasPrefix(payload, []byte{0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1}) {
+		switch ext {
+		case ".ppt":
+			return "application/vnd.ms-powerpoint"
+		case ".doc":
+			return "application/msword"
+		case ".xls":
+			return "application/vnd.ms-excel"
+		}
+	}
+	return "application/octet-stream"
+}
+
+func officeZIPFormat(ext string) (member, mime string) {
+	switch ext {
+	case ".pptx":
+		return "ppt/presentation.xml", "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+	case ".docx":
+		return "word/document.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	case ".xlsx":
+		return "xl/workbook.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	default:
+		return "", ""
+	}
 }
 func (m *outboundMedia) payload(r whatsmeow.UploadResponse, caption string) *waE2E.Message {
 	if m.mode == "photo" {
