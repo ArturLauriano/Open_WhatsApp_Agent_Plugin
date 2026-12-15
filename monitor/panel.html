@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<title>WhatsApp Dot Monitor</title>
+<style>
+:root{font:16px "Segoe UI",system-ui;color:#19312b;background:#edf5f1}
+*{box-sizing:border-box}body{margin:0}main{max-width:850px;margin:5vh auto;padding:24px}
+h1{font-size:clamp(28px,5vw,44px);margin:0 0 20px;letter-spacing:-.04em}
+section{background:#fff;border:1px solid #cdded5;border-radius:16px;padding:22px;margin:16px 0}
+.controls{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+button,input,select{font:inherit;padding:9px 12px;border:1px solid #a0bdb1;border-radius:8px;background:white;color:inherit}
+button{cursor:pointer;font-weight:600}button.primary{background:#16634d;color:white;border-color:#16634d}
+button:disabled{opacity:.55;cursor:wait}input[type=search]{flex:1;min-width:150px}
+ul{padding:0;list-style:none;max-height:48vh;overflow:auto;margin:16px 0}
+li label{display:flex;gap:12px;align-items:center;padding:10px;border-bottom:1px solid #e1ece6}
+small{display:block;color:#526a61;overflow-wrap:anywhere}#status{min-height:1.5em}
+</style>
+<main>
+<h1>WhatsApp Dot Monitor</h1>
+<section aria-labelledby="sync-title">
+<h2 id="sync-title">Sincronização</h2>
+<div class="controls"><button id="sync" class="primary">Sincronizar agora</button>
+<label><input id="hourly" type="checkbox"> A cada hora</label></div>
+
+</section>
+<section aria-labelledby="chats-title">
+<h2 id="chats-title">Conversas autorizadas</h2>
+<p id="instructions">Na primeira vez, os contatos aparecem marcados e os grupos, desmarcados. Revise antes de salvar; nada é autorizado só por aparecer marcado.</p>
+<p id="status" role="status"></p>
+<div class="controls"><button id="load">Buscar contatos e grupos</button>
+<button id="all-contacts">Marcar contatos</button>
+<button id="no-contacts">Desmarcar contatos</button>
+<input id="filter" type="search" placeholder="Buscar nome ou JID" aria-label="Buscar nome ou JID">
+<select id="kind" aria-label="Tipo de conversa"><option value="">Todas</option><option value="group">Grupos</option><option value="contact">Contatos</option></select></div>
+<ul id="list"></ul>
+<div class="controls"><button id="save" class="primary">Salvar configuração</button><span id="count"></span></div>
+</section>
+</main>
+<script type="application/json" id="setup-data">null</script>
+<script>
+const token = location.hash.slice(1);
+const portable = JSON.parse(document.getElementById('setup-data').textContent);
+if(!portable && token) history.replaceState(null, '', '/');
+const el = id => document.getElementById(id);
+const buttons = document.querySelectorAll('button');
+let directory = {}, selected = new Set(), busy = false, configured = false, defaultsApplied = false, stateLoaded = false, savedCount = 0, syncStatus;
+const isGroup = id => portable ? id[0] === 'g' : id.endsWith('@g.us');
+const names = {idle:'Aguardando solicitação',running:'Sincronizando…',completed:'Ciclo concluído',
+  time_limit:'Janela encerrada. Consulte os dados disponíveis e a fila.',failed:'Falha. Confira o pareamento e os logs.',
+  empty_allowlist:'Selecione e salve pelo menos uma conversa.',interrupted:'Ciclo interrompido.'};
+function render(){
+  const list = el('list');
+  list.replaceChildren();
+  const term = el('filter').value.toLowerCase();
+  for(const [id,name] of Object.entries(directory).sort((a,b)=>a[1].localeCompare(b[1],'pt-BR'))){
+    const group = isGroup(id);
+    const kind = el('kind').value;
+    if((kind && kind !== (group?'group':'contact')) || !(name+(portable?'':' '+id)).toLowerCase().includes(term)) continue;
+    const row = document.createElement('li'), label = document.createElement('label');
+    const box = document.createElement('input'), text = document.createElement('span'), jid = document.createElement('small');
+    box.type='checkbox'; box.checked=selected.has(id);
+    box.onchange=()=>{box.checked?selected.add(id):selected.delete(id); count();};
+    text.textContent=name; if(!portable){jid.textContent=id; text.append(jid);} label.append(box,text); row.append(label); list.append(row);
+  }
+  count();
+}
+function count(){
+  const groups=[...selected].filter(isGroup).length;
+  el('count').textContent=(selected.size-groups)+' contato(s) e '+groups+' grupo(s)';
+}
+async function request(action, data={}){
+  const response=await fetch('/v1/panel',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+    body:JSON.stringify({action,...data})});
+  const payload=await response.json();
+  if(!response.ok) throw new Error(payload.error || 'Abra o painel pelo comando do proprietário.');
+  const sync=payload.sync;
+  syncStatus=sync.status;
+  el('status').textContent=names[sync.status]+(sync.finished?' · '+new Date(sync.finished*1000).toLocaleString('pt-BR'):'');
+  return payload;
+}
+function preselect(){
+  if(configured || defaultsApplied) return false;
+  defaultsApplied = true;
+  return true;
+}
+function buttonsReady(){
+  buttons.forEach(b=>b.disabled=!token && !portable);
+  el('sync').disabled=!token || savedCount===0;
+  el('save').disabled=(!token && !portable) || (!configured && !defaultsApplied);
+}
+async function operate(action,data){
+  if(busy) return;
+  busy=true; buttons.forEach(b=>b.disabled=true);
+  try{
+    if(action==='directory') el('status').textContent='Buscando contatos e grupos…';
+    const payload=await request(action,data);
+    if(!stateLoaded||action==='state'||action==='save'){
+      stateLoaded=true; configured=payload.configured;
+      savedCount=payload.selected.length;
+      selected=new Set(payload.selected); el('hourly').checked=payload.hourly;
+    }
+    directory=payload.directory;
+    const applied=action==='directory' && preselect();
+    render();
+    if(applied) el('status').textContent='Selecione os contatos e grupos que deseja autorizar. Depois, salve.';
+    if(action==='save') el('status').textContent='Configuração salva.';
+  }catch(error){el('status').textContent=error.message;}
+  finally{busy=false; buttonsReady();}
+}
+function toggleContacts(check){
+  const contacts=Object.keys(directory).filter(id=>!isGroup(id));
+  if(!contacts.length){el('status').textContent='Busque os contatos primeiro.';return;}
+  contacts.forEach(id=>check?selected.add(id):selected.delete(id));
+  render();
+  el('status').textContent='Seleção alterada. Salve para confirmar.';
+}
+function savePortable(){
+  const blob=new Blob([JSON.stringify({request:portable.request,selected:[...selected]})],{type:'application/json'});
+  const url=URL.createObjectURL(blob), a=document.createElement('a');
+  a.href=url; a.download='selecao-whatsapp.json'; a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+  el('status').textContent='Seleção baixada. Envie o JSON ao seu Dot pela conversa privada.';
+}
+el('load').onclick=()=>operate('directory');
+el('all-contacts').onclick=()=>toggleContacts(true);
+el('no-contacts').onclick=()=>toggleContacts(false);
+el('sync').onclick=()=>operate('sync');
+el('save').onclick=()=>portable ? savePortable() : operate('save',{selected:[...selected],hourly:el('hourly').checked});
+el('filter').oninput=render; el('kind').onchange=render;
+if(portable){
+  el('sync-title').parentElement.hidden=true;
+  el('load').hidden=true;
+  el('save').textContent='Baixar seleção';
+  directory=portable.directory;
+  selected=new Set(portable.selected);
+  configured=portable.configured;
+  preselect();
+  render(); buttonsReady();
+}else if(token){
+  operate('state').then(()=>operate('directory'));
+  setInterval(()=>{if(!busy && syncStatus==='running') request('state').catch(()=>{});},5000);
+}else{
+  buttonsReady();
+  el('status').textContent='Abra o painel pelo comando do proprietário.';
+}
+</script>
+</html>

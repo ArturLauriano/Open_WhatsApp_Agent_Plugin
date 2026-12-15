@@ -1,0 +1,5 @@
+-r ../requirements-audio.txt
+# Faster Whisper 1.2.1 calls av.open with metadata_errors.
+av==16.1.0
+# The managed environment can use a SOCKS proxy for model downloads.
+socksio==1.0.0

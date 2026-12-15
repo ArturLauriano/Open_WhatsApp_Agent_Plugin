@@ -1,0 +1,5 @@
+**
+!*.go
+!*.sql
+!go.mod
+!go.sum

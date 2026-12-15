@@ -1,0 +1,73 @@
+name: whatsapp-dot-monitor
+x-common: &common
+  restart: unless-stopped
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  logging:
+    driver: json-file
+    options: {max-size: "5m", max-file: "2"}
+x-build: &build
+  context: .
+  args: {WDM_UID: "${WDM_UID:-1000}"}
+services:
+  bridge:
+    <<: *common
+    build:
+      context: bridge
+      args: {WDM_UID: "${WDM_UID:-1000}"}
+    environment: {BRIDGE_BIND: "0.0.0.0:8091"}
+    volumes:
+      - session:/session
+      - source:/source
+      - ${WDM_CONFIG:?set WDM_CONFIG}/policy:/config:ro
+      - ${WDM_CONFIG}/bridge.token:/secrets/bridge:ro
+  worker:
+    <<: *common
+    build: {<<: *build, target: worker}
+    depends_on: [bridge]
+    environment:
+      BRIDGE_URL: http://bridge:8091
+      WHISPER_MODEL: ${WHISPER_MODEL:-small}
+      WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
+      WHISPER_COMPUTE: ${WHISPER_COMPUTE:-int8}
+      WHISPER_LANGUAGE: ${WHISPER_LANGUAGE:-}
+    volumes:
+      - source:/source:ro
+      - idx:/index
+      - models:/cache
+      - ${WDM_CONFIG}/policy:/config:ro
+      - ${WDM_CONFIG}/bridge.token:/secrets/bridge:ro
+  query:
+    <<: *common
+    build: {<<: *build, target: base}
+    environment: {QUERY_BIND: "0.0.0.0"}
+    depends_on: [worker]
+    ports: ["127.0.0.1:8790:8790"]
+    volumes:
+      - idx:/index:ro
+      - ${WDM_CONFIG}/policy:/config:ro
+      - ${WDM_CONFIG}/read.token:/secrets/read:ro
+  mcp:
+    <<: *common
+    profiles: [mcp]
+    build: {<<: *build, target: mcp}
+    depends_on: [worker]
+    ports: ["127.0.0.1:8791:8791"]
+    environment:
+      MCP_BIND: "0.0.0.0"
+      OAUTH_ISSUER: ${OAUTH_ISSUER:-}
+      OAUTH_OWNER_SUB: ${OAUTH_OWNER_SUB:-}
+      MCP_RESOURCE: ${MCP_RESOURCE:-}
+    volumes:
+      - idx:/index:ro
+      - ${WDM_CONFIG}/policy:/config:ro
+      - type: bind
+        source: ${WDM_CONFIG}/oauth-public.pem
+        target: /oauth/public.pem
+        read_only: true
+        bind: {create_host_path: false}
+volumes:
+  session:
+  source:
+  idx:
+  models:

@@ -1,0 +1,397 @@
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/mdp/qrterminal/v3"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
+	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+)
+
+func setting(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+var internationalPhone = regexp.MustCompile(`^[1-9][0-9]{6,14}$`)
+
+func loadPairPhone() (string, error) {
+	path := os.Getenv("WDM_PAIR_PHONE_FILE")
+	if path == "" {
+		return "", errors.New("private phone input file required")
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", errors.New("cannot read private phone input")
+	}
+	phone := strings.TrimPrefix(strings.TrimSpace(string(b)), "+")
+	if !internationalPhone.MatchString(phone) {
+		return "", errors.New("enter international phone number with country code, digits only")
+	}
+	return phone, nil
+}
+
+func workerAPI(client *whatsmeow.Client, db *sql.DB, token string, offline *atomic.Bool) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]bool{"connected": client.IsConnected() && client.IsLoggedIn(), "offline_ready": offline.Load()})
+	})
+	mux.HandleFunc("POST /audio", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Chat string
+			ID   string
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&q) != nil {
+			w.WriteHeader(400)
+			return
+		}
+		chats, err := policy()
+		if err != nil || chats[q.Chat] == "" {
+			w.WriteHeader(404)
+			return
+		}
+		var link string
+		var key, hash, enc []byte
+		var length int64
+		err = db.QueryRow("SELECT url,media_key,file_sha256,file_enc_sha256,coalesce(file_length,0) FROM messages WHERE chat_jid=? AND id=? AND media_type='audio'", q.Chat, q.ID).Scan(&link, &key, &hash, &enc, &length)
+		if err != nil {
+			w.WriteHeader(404)
+			return
+		}
+		if length <= 0 || length > 64<<20 || len(key) != 32 || len(hash) != 32 || len(enc) != 32 {
+			w.WriteHeader(422)
+			return
+		}
+		u, err := url.Parse(link)
+		if err != nil || !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") {
+			w.WriteHeader(422)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+		defer cancel()
+		data, err := client.DownloadMediaWithPath(ctx, u.RequestURI(), enc, hash, key, whatsmeow.MediaAudio, "", false)
+		if err != nil {
+			w.WriteHeader(502)
+			return
+		}
+		if int64(len(data)) != length {
+			w.WriteHeader(422)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Write(data)
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+			w.WriteHeader(401)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func run() error {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	if os.Getenv("WDM_BOUNDED_CYCLE") == "1" {
+		timer := time.AfterFunc(190*time.Second, cancel)
+		defer timer.Stop()
+	}
+	chatsAtStartup, err := policy()
+	if err != nil {
+		return errors.New("allowlist unavailable or invalid")
+	}
+	mode := "serve"
+	if len(os.Args) > 1 {
+		mode = os.Args[1]
+	}
+	attachmentMode := mode == "download-attachment"
+	if attachmentMode && (len(os.Args) != 4 || !jidPattern.MatchString(os.Args[2]) || !attachmentIDPattern.MatchString(os.Args[3])) {
+		return errors.New("expected exact chat and message ID")
+	}
+	outboundMode := mode == "send-approved" || mode == "verify-recipient" || mode == "verify-group"
+	var outboundRequest approvedMessage
+	if outboundMode {
+		outboundRequest, err = outboundInput(mode)
+		if err != nil {
+			return err
+		}
+	}
+	switch mode {
+	case "serve", "pair", "directory", "send-approved", "verify-recipient", "verify-group", "download-attachment":
+	case "pair-code":
+		if len(chatsAtStartup) == 0 {
+			return errors.New("authorize chats first, or use pair-code-setup to link without collecting")
+		}
+	case "pair-code-setup":
+		if len(chatsAtStartup) != 0 {
+			return errors.New("pair-code-setup requires an empty allowlist")
+		}
+	default:
+		return errors.New("expected serve, pair, pair-code, pair-code-setup or directory")
+	}
+	pairByCode := mode == "pair-code" || mode == "pair-code-setup"
+	collect := mode != "pair-code-setup" && mode != "directory"
+	session, err := sqlstore.New(ctx, "sqlite", setting("SESSION_DB", "/session/whatsapp.db")+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)", nil)
+	if err != nil {
+		return errors.New("cannot initialize session store")
+	}
+	defer session.Close()
+	device, err := session.GetFirstDevice(ctx)
+	if err != nil {
+		return errors.New("cannot read device")
+	}
+	client := whatsmeow.NewClient(device, nil)
+	defer client.Disconnect()
+	db, err := openMessages(setting("MESSAGES_DB", "/source/messages.db"))
+	if err != nil {
+		return errors.New("cannot initialize message store")
+	}
+	defer db.Close()
+	if attachmentMode {
+		if device.ID == nil {
+			return errors.New("pairing required")
+		}
+		return downloadAttachment(ctx, client, db, os.Args[2], os.Args[3])
+	}
+	accept := func(jid types.JID, chats map[string]string) string {
+		j := jid.ToNonAD().String()
+		if chats[j] != "" {
+			return j
+		}
+		if jid.Server == types.HiddenUserServer || jid.Server == types.DefaultUserServer {
+			alternate, e := device.GetAltJID(ctx, jid.ToNonAD())
+			if e == nil && chats[alternate.String()] != "" {
+				return alternate.String()
+			}
+		}
+		return ""
+	}
+	client.SynchronousAck = true
+	var offline atomic.Bool
+	client.AddEventHandlerWithSuccessStatus(func(event any) bool {
+		switch v := event.(type) {
+		case *events.LoggedOut:
+			log.Print("device logged out; pairing required")
+			cancel()
+		case *events.Connected:
+			log.Print("connected")
+		case *events.Disconnected:
+			offline.Store(false)
+			log.Print("disconnected")
+		case *events.OfflineSyncCompleted:
+			offline.Store(true)
+		case *events.Message, *events.HistorySync:
+			if !collect {
+				return true
+			}
+			chats, e := policy()
+			if e != nil {
+				log.Print("invalid policy")
+				return false
+			}
+			switch m := v.(type) {
+			case *events.Message:
+				j := accept(m.Info.Chat, chats)
+				if j == "" && (m.Info.Chat.Server == types.HiddenUserServer || m.Info.Chat.Server == types.DefaultUserServer) {
+					alternate := m.Info.SenderAlt
+					if m.Info.IsFromMe {
+						alternate = m.Info.RecipientAlt
+					}
+					if !alternate.IsEmpty() {
+						j = accept(alternate, chats)
+					}
+				}
+				if j != "" {
+					e = save(db, m, j, chats[j])
+				}
+			case *events.HistorySync:
+				received, eligible := 0, 0
+				cutoff := uint64(time.Now().Add(-7 * 24 * time.Hour).Unix())
+				for _, conv := range m.Data.GetConversations() {
+					received += len(conv.GetMessages())
+					jid, err := types.ParseJID(conv.GetID())
+					if err != nil {
+						continue
+					}
+					j := accept(jid, chats)
+					if j == "" {
+						continue
+					}
+					for _, raw := range conv.GetMessages() {
+						webMessage := raw.GetMessage()
+						if webMessage == nil || webMessage.GetMessageTimestamp() < cutoff {
+							continue
+						}
+						eligible++
+						msg, err := client.ParseWebMessage(jid, webMessage)
+						if err != nil {
+							continue
+						}
+						if e = save(db, msg, j, chats[j]); e != nil {
+							break
+						}
+					}
+					if e != nil {
+						break
+					}
+				}
+				log.Printf("history batch %s: %d received, %d in authorized chats within seven days", m.Data.GetSyncType(), received, eligible)
+			}
+			if e != nil {
+				log.Print("message persistence failed")
+				return false
+			}
+		}
+		return true
+	})
+	if device.ID == nil {
+		if mode != "pair" && !pairByCode {
+			return errors.New("pairing required")
+		}
+		var phone string
+		if pairByCode {
+			phone, err = loadPairPhone()
+			if err != nil {
+				return err
+			}
+		}
+		qr, err := client.GetQRChannel(ctx)
+		if err != nil {
+			return errors.New("QR unavailable")
+		}
+		if err = client.ConnectContext(ctx); err != nil {
+			return errors.New("connect failed")
+		}
+		codeIssued := false
+		for item := range qr {
+			if item.Event == "code" {
+				if mode == "pair" {
+					qrterminal.GenerateHalfBlock(item.Code, qrterminal.L, os.Stdout)
+				} else if !codeIssued {
+					pairCtx, stop := context.WithTimeout(ctx, 20*time.Second)
+					code, pairErr := client.PairPhone(pairCtx, phone, false, whatsmeow.PairClientChrome, "Chrome (Linux)")
+					stop()
+					if pairErr != nil || code == "" {
+						return errors.New("WhatsApp could not issue a pairing code")
+					}
+					codeIssued = true
+					fmt.Println(code)
+				}
+			}
+			if item.Event == "success" {
+				if !client.WaitForConnection(40 * time.Second) {
+					return errors.New("pairing stored; initial connection unavailable")
+				}
+				fmt.Println("Paired")
+				if !collect {
+					return nil
+				}
+				fmt.Println("Receiving initial history. Keep this window open for 90 seconds.")
+				timer := time.NewTimer(90 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				fmt.Println("Initial history window finished.")
+				return nil
+			}
+		}
+		return errors.New("pairing expired")
+	}
+	if mode == "pair" || pairByCode {
+		fmt.Println("Already paired")
+		return nil
+	}
+	if err = client.ConnectContext(ctx); err != nil {
+		return errors.New("connect failed")
+	}
+	if outboundMode {
+		return outbound(ctx, client, outboundRequest, mode == "send-approved", chatsAtStartup)
+	}
+	if mode == "directory" {
+		if !client.WaitForConnection(30 * time.Second) {
+			return errors.New("directory offline")
+		}
+		groups, err := client.GetJoinedGroups(ctx)
+		if err != nil {
+			return errors.New("groups unavailable")
+		}
+		entries := map[string]string{}
+		for _, g := range groups {
+			entries[g.JID.String()] = g.Name
+		}
+		// Refresh the linked device's address book before reading contact names.
+		agendaCtx, stopAgenda := context.WithTimeout(ctx, 15*time.Second)
+		if err := client.FetchAppState(agendaCtx, appstate.WAPatchCriticalUnblockLow, true, false); err != nil {
+			log.Print("address book refresh unavailable; using cached names")
+		}
+		stopAgenda()
+		contacts, err := device.Contacts.GetAllContacts(ctx)
+		if err != nil {
+			return errors.New("contacts unavailable")
+		}
+		for j, c := range contacts {
+			if j.Server != types.DefaultUserServer && j.Server != types.HiddenUserServer {
+				continue
+			}
+			other, _ := device.GetAltJID(ctx, j)
+			linked := contacts[other]
+			entries[j.String()] = contactName(c, linked)
+			if entries[j.String()] == "" && !other.IsEmpty() && other.Server == types.DefaultUserServer {
+				entries[j.String()] = "+" + other.User
+			}
+		}
+		return json.NewEncoder(os.Stdout).Encode(entries)
+	}
+	raw, err := os.ReadFile(setting("BRIDGE_TOKEN_FILE", "/secrets/bridge"))
+	token := strings.TrimSpace(string(raw))
+	if err != nil || len(token) < 32 {
+		return errors.New("bridge secret unavailable")
+	}
+	srv := http.Server{Addr: setting("BRIDGE_BIND", "127.0.0.1:8091"), Handler: workerAPI(client, db, token, &offline), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 100 * time.Second}
+	go func() { <-ctx.Done(); srv.Close() }()
+	log.Print("worker interface ready")
+	err = srv.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func contactName(contact, linked types.ContactInfo) string {
+	for _, name := range []string{contact.FullName, linked.FullName, contact.FirstName, linked.FirstName,
+		contact.PushName, linked.PushName, contact.BusinessName, linked.BusinessName} {
+		if name = strings.TrimSpace(name); name != "" {
+			return name
+		}
+	}
+	return ""
+}
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}

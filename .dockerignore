@@ -1,0 +1,6 @@
+**
+!monitor/
+!monitor/*.py
+!monitor/*.sql
+!requirements-audio.txt
+!requirements-mcp.txt
