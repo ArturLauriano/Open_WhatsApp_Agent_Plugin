@@ -29,3 +29,10 @@ WebP). `text` é a legenda aprovada ou uma string vazia. Vale uma única
 aprovação por arquivo e destino. Não inclua dados privados ou credenciais
 em logs, testes ou no repositório. Apague a cópia privada após o envio ou
 após verificar o estado de uma tentativa incerta.
+
+Use `document` para enviar PowerPoint (`.pptx` ou `.ppt`), Word, Excel,
+PDF, ZIP ou qualquer outro arquivo regular dentro do limite. Os formatos
+Office reconhecidos recebem o tipo correspondente; outros formatos seguem
+como documento genérico, com nome e bytes originais. A ferramenta não abre
+nem executa o arquivo. A verificação de destinatário e de hash e a aprovação
+por arquivo continuam obrigatórias. O WhatsApp ainda pode rejeitar um envio.
