@@ -135,16 +135,34 @@ def bridge(route, payload=None):
     return data
 
 
+class AudioConfigurationError(RuntimeError):
+    """The selected Python cannot run the local audio engine."""
+
+
+def whisper_model_class():
+    try:
+        from faster_whisper import WhisperModel
+    except (ImportError, OSError) as exc:
+        raise AudioConfigurationError(
+            "Cannot load faster-whisper in the selected Python. "
+            "Use the plugin's virtual environment without resolving its Python symlink, "
+            "and install or repair the audio requirements there."
+        ) from exc
+    return WhisperModel
+
+
 class Transcriber:
     def __init__(self):
         self.engine = None
         self.model = os.getenv("WHISPER_MODEL", "small")
 
+    def check_configuration(self):
+        if self.engine is None:
+            whisper_model_class()
+
     def __call__(self, data):
         if self.engine is None:
-            from faster_whisper import WhisperModel
-
-            self.engine = WhisperModel(
+            self.engine = whisper_model_class()(
                 self.model,
                 device=os.getenv("WHISPER_DEVICE", "cpu"),
                 compute_type=os.getenv("WHISPER_COMPUTE", "int8"),
@@ -183,6 +201,8 @@ def process_one(db, download, transcribe, now=time.time):
             (lease, now() + 1800, row["doc"]),
         )
     try:
+        if isinstance(transcribe, Transcriber):
+            transcribe.check_configuration()
         data = download(row["chat"], row["id"])
         text, language, model = transcribe(data)
         with db:
@@ -204,7 +224,8 @@ def process_one(db, download, transcribe, now=time.time):
                 )
     except Exception as exc:
         attempts = row["attempts"] + 1
-        status = "failed" if attempts >= MAX_ATTEMPTS else "retry"
+        configuration_failed = isinstance(exc, AudioConfigurationError)
+        status = "failed" if configuration_failed or attempts >= MAX_ATTEMPTS else "retry"
         with db:
             db.execute(
                 """UPDATE jobs SET status=?,attempts=?,available=?,error=?,lease=NULL
@@ -212,13 +233,16 @@ def process_one(db, download, transcribe, now=time.time):
                 (
                     status,
                     attempts,
-                    now() + min(3600, 15 * 2**attempts),
+                    0 if configuration_failed else now() + min(3600, 15 * 2**attempts),
                     type(exc).__name__,
                     row["doc"],
                     lease,
                 ),
             )
-        LOG.warning("audio job %s (%s)", status, type(exc).__name__)
+        if configuration_failed:
+            LOG.warning("Audio configuration: %s", exc)
+        else:
+            LOG.warning("audio job %s (%s)", status, type(exc).__name__)
     return True
 
 

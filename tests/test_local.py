@@ -89,6 +89,22 @@ class LocalTest(unittest.TestCase):
             self.idx.execute("SELECT count(*) FROM outbox").fetchone()[0], 3
         )
 
+    def test_audio_configuration_error_does_not_download_or_retry(self):
+        from unittest.mock import Mock, patch
+
+        self.sync()
+        download = Mock()
+        with patch.dict("sys.modules", {"faster_whisper": None}):
+            self.assertTrue(
+                worker.process_one(self.idx, download, worker.Transcriber(), lambda: 0)
+            )
+            self.assertFalse(
+                worker.process_one(self.idx, download, worker.Transcriber(), lambda: 1e10)
+            )
+        download.assert_not_called()
+        job = self.idx.execute("SELECT status, attempts, error FROM jobs").fetchone()
+        self.assertEqual(tuple(job), ("failed", 1, "AudioConfigurationError"))
+
     def test_context_allowlist_and_revocation(self):
         self.assertEqual(
             len(self.search("context", chat=CONTACT, id="one", radius=1)), 2

@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 
 from .db import JID, database, initialize, policy, secret
-from .worker import bridge, sync
+from .worker import AudioConfigurationError, bridge, sync, whisper_model_class
 
 
 def replace_json(path, data):
@@ -104,6 +104,14 @@ class Controller:
                     }
                 status = row["status"] if row["doc"] is not None else "not_requested"
                 if request and status != "failed":
+                    try:
+                        whisper_model_class()
+                    except AudioConfigurationError as exc:
+                        return {
+                            "status": "unavailable",
+                            "reason": "audio_configuration",
+                            "message": str(exc),
+                        }
                     db.execute(
                         "INSERT OR IGNORE INTO jobs(doc) VALUES(?)", (row["row"],)
                     )
