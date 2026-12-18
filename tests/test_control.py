@@ -1,4 +1,5 @@
 import json
+import sys
 import tempfile
 import threading
 import unittest
@@ -112,15 +113,29 @@ class ControlTest(unittest.TestCase):
                             )[1]["audio"]["status"],
                             "unavailable",
                         )
-                        for _ in range(2):
+                        with patch.dict(sys.modules, {"faster_whisper": None}):
+                            error = post(
+                                "/v1/query", "r" * 48,
+                                {"action": "transcribe", "args": args},
+                            )[1]["audio"]
+                        self.assertEqual(error["status"], "unavailable")
+                        self.assertEqual(error["reason"], "audio_configuration")
+                        self.assertIn("faster-whisper", error["message"])
+                        controller.start.assert_not_called()
+                        with closing(database()) as db:
                             self.assertEqual(
-                                post(
-                                    "/v1/query",
-                                    "r" * 48,
-                                    {"action": "transcribe", "args": args},
-                                )[1]["audio"]["status"],
-                                "pending",
+                                db.execute("SELECT count(*) FROM audio_requests").fetchone()[0], 0
                             )
+                        with patch("monitor.control.whisper_model_class"):
+                            for _ in range(2):
+                                self.assertEqual(
+                                    post(
+                                        "/v1/query",
+                                        "r" * 48,
+                                        {"action": "transcribe", "args": args},
+                                    )[1]["audio"]["status"],
+                                    "pending",
+                                )
                     with (
                         closing(database()) as db,
                         patch.dict("os.environ", {"WDM_BOUNDED_CYCLE": "1"}),

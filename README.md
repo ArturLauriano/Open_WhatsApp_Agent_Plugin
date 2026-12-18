@@ -85,6 +85,15 @@ The authorization panel controls which conversations the installation can query.
 
 See the [on-demand installation guide](docs/cloud-local.md) for dependency setup, persistent private storage, and pairing by code. The installer creates an empty allowlist and local credentials but does not link to WhatsApp on its own. The `doctor` command checks the installation without contacting WhatsApp.
 
+### Audio runtime troubleshooting
+
+If a transcribe request reports `audio_configuration`, select the plugin's virtual
+environment and install its audio requirements there. Use the virtual environment's
+Python path as written (e.g. `/path/to/venv/bin/python`); do not pass it through
+`realpath` or another symlink resolver. Restart the gateway after correcting the
+environment, then request the audio again. Cached transcripts and text lookups
+do not require the audio engine.
+
 <a id="instalação-local-no-windows"></a>
 
 ## Local installation on Windows

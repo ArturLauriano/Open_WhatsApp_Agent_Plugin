@@ -21,6 +21,7 @@ export DOT_READ_TOKEN_FILE="$QUERY_TOKEN_FILE"
 export BRIDGE_BIND=127.0.0.1:8091 QUERY_BIND=127.0.0.1
 unset BRIDGE_URL
 export PYTHONDONTWRITEBYTECODE=1
+# Keep the symlink path: resolving it can make Python ignore the virtual environment.
 if [[ -x "$WDM_STATE/venv/bin/python" ]]; then
   py="${WDM_PYTHON:-$WDM_STATE/venv/bin/python}"
 else
@@ -88,8 +89,12 @@ PYTHON
     test -x "$bridge" || { echo 'Bridge not installed. Run bash cloud/install.sh.' >&2; exit 2; }
     exec "$py" - <<'PY'
 import sqlite3
-from faster_whisper import WhisperModel
 from monitor.db import policy
+from monitor.worker import AudioConfigurationError, whisper_model_class
+try:
+    whisper_model_class()
+except AudioConfigurationError as exc:
+    raise SystemExit(str(exc)) from None
 with sqlite3.connect(":memory:") as db:
     db.execute("CREATE VIRTUAL TABLE local_check USING fts5(body)")
 print(f"Local prerequisites OK. Authorized chats: {len(policy())}. WhatsApp not contacted.")
