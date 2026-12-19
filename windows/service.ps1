@@ -38,10 +38,9 @@ if ($Service -in 'pair','directory') {
 # Owner-only operator commands; pass the approved JSON to the bridge over stdin.
 # Keep payloads and interactive verification output out of service log files.
 if ($Service -in 'send-approved','verify-recipient','verify-group') {
-    if (-not [Console]::IsInputRedirected) {
+    if ($Service -ne 'verify-recipient' -and -not [Console]::IsInputRedirected) {
         throw 'Provide the operator request over redirected standard input.'
     }
-    $env:WDM_ON_DEMAND_ROOT = $Root
     $env:WDM_OUTBOUND_JOURNAL = Join-Path $Root 'outbound'
     & .\bridge.exe $Service
     exit $LASTEXITCODE

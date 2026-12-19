@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -47,9 +48,14 @@ type outboundMedia struct {
 	bytes            []byte
 }
 
+var errWindowsAttachment = errors.New("native Windows sending supports text only; nothing sent")
+
 func readApprovedAttachment(state string, a *approvedAttachment) (*outboundMedia, error) {
 	if a == nil {
 		return nil, nil
+	}
+	if runtime.GOOS == "windows" {
+		return nil, errWindowsAttachment
 	}
 	if !validApprovedAttachment(a) || !filepath.IsAbs(state) {
 		return nil, errors.New("invalid approved attachment; nothing sent")

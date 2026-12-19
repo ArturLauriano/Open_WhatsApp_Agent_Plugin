@@ -17,7 +17,9 @@ Para PDF, outro documento ou foto, siga o mesmo fluxo de aprovação e consulte 
 ## Windows nativo
 
 Atualize a ponte e o script de serviço reinstalando no mesmo diretório privado
-do proprietário, com as tarefas de serviço temporariamente paradas. Execute o
+do proprietário, com as tarefas de serviço temporariamente paradas. Isso mantém
+a sessão vinculada, a lista de conversas autorizadas e o diário de envios.
+Reinicie a tarefa sob demanda após atualizar. Execute o
 envio somente na conta do proprietário, **não** na conta do agente de leitura.
 
 No **Prompt de Comando (cmd.exe)**, redirecione a entrada de um arquivo privado
@@ -28,7 +30,11 @@ no PowerShell; ele não é um redirecionamento válido lá.
 powershell.exe -NoProfile -File "%LOCALAPPDATA%\WhatsAppDotMonitorOwner\app\service.ps1" -Service send-approved < "entrada-privada.json"
 ```
 
-Os modos `verify-recipient` e `verify-group` usam o mesmo redirecionamento, sem
-enviar nada. No Windows, o envio não inicia se outra ponte estiver usando a
+`verify-group` usa o mesmo redirecionamento, com o ID do grupo em texto simples.
+`verify-recipient` lê o número do arquivo privado apontado por
+`WDM_PAIR_PHONE_FILE`. Nenhum desses modos envia mensagem.
+
+O Windows nativo aceita **somente texto**. O envio de anexos continua disponível
+no Linux/nuvem e é rejeitado no Windows antes de conectar ao WhatsApp. No Windows, o envio não inicia se outra ponte estiver usando a
 mesma instalação. No modo sob demanda, aguarde o término da sincronização; no
 modo contínuo, pare temporariamente o serviço da ponte antes do envio.

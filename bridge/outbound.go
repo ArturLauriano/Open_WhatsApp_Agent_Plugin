@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -108,7 +109,11 @@ func outboundInput(mode string) (approvedMessage, error) {
 	var err error
 	switch mode {
 	case "send-approved":
-		return parseApprovedMessage(os.Stdin)
+		q, err = parseApprovedMessage(os.Stdin)
+		if err == nil && q.Attachment != nil && runtime.GOOS == "windows" {
+			return q, errWindowsAttachment
+		}
+		return q, err
 	case "verify-group":
 		b, err := io.ReadAll(io.LimitReader(os.Stdin, 513))
 		if err != nil || len(b) > 512 {
