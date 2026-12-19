@@ -11,7 +11,7 @@ try {
     $service = Join-Path $app 'service.ps1'
     Copy-Item -LiteralPath (Join-Path $repo 'windows/service.ps1') -Destination $service
     $fixture = Join-Path $root 'private input.json'
-    $body = '{"approval_id":"synthetic","phone":"12025550123","text":"' + [char]0x00E1 + '"}'
+    $body = '{"approval_id":"synthetic","phone":"12025550123","text":"' + [char]0x00E1 + '","attachment":{"name":"synthetic.pdf","mode":"document","sha256":"' + ('a' * 64) + '"}}'
     [IO.File]::WriteAllText($fixture, $body, [Text.UTF8Encoding]::new($false))
     $expected = (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant()
     foreach ($mode in @('send-approved','verify-group')) {
@@ -25,5 +25,5 @@ try {
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }
-Write-Host 'Native Windows operator preserved input bytes and native exit codes.'
+Write-Host 'Native Windows operator preserved attachment request bytes, private state, and native exit codes.'
 exit 0

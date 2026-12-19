@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -48,39 +47,43 @@ type outboundMedia struct {
 	bytes            []byte
 }
 
-var errWindowsAttachment = errors.New("native Windows sending supports text only; nothing sent")
-
 func readApprovedAttachment(state string, a *approvedAttachment) (*outboundMedia, error) {
 	if a == nil {
 		return nil, nil
-	}
-	if runtime.GOOS == "windows" {
-		return nil, errWindowsAttachment
 	}
 	if !validApprovedAttachment(a) || !filepath.IsAbs(state) {
 		return nil, errors.New("invalid approved attachment; nothing sent")
 	}
 	staging := filepath.Join(state, "outbound-staging")
-	folder, err := os.Lstat(staging)
-	if err != nil || !folder.IsDir() || folder.Mode().Perm()&0077 != 0 {
+	folder, err := openPrivateStaging(staging)
+	if err != nil {
 		return nil, errors.New("private outbound staging folder required; nothing sent")
+	}
+	defer folder.Close()
+	folderInfo, err := folder.Stat()
+	if err != nil {
+		return nil, errors.New("cannot inspect outbound staging; nothing sent")
 	}
 	root, err := os.OpenRoot(staging)
 	if err != nil {
 		return nil, errors.New("cannot open outbound staging; nothing sent")
 	}
 	defer root.Close()
+	rootInfo, err := root.Stat(".")
+	if err != nil || !os.SameFile(folderInfo, rootInfo) {
+		return nil, errors.New("outbound staging folder changed; nothing sent")
+	}
 	info, err := root.Lstat(a.Name)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() <= 0 || info.Size() > outboundMediaLimit {
+	if err != nil || !info.Mode().IsRegular() || !privateStagedMode(info) || info.Size() <= 0 || info.Size() > outboundMediaLimit {
 		return nil, errors.New("expected a private regular staged file of at most 20 MiB; nothing sent")
 	}
-	f, err := root.Open(a.Name)
+	f, err := openPrivateStagedFile(root, staging, a.Name)
 	if err != nil {
 		return nil, errors.New("cannot open approved attachment; nothing sent")
 	}
 	defer f.Close()
 	opened, err := f.Stat()
-	if err != nil || !os.SameFile(info, opened) || !opened.Mode().IsRegular() || opened.Mode().Perm()&0077 != 0 {
+	if err != nil || !os.SameFile(info, opened) || !opened.Mode().IsRegular() || !privateStagedMode(opened) {
 		return nil, errors.New("staged file changed; nothing sent")
 	}
 	b, err := io.ReadAll(io.LimitReader(f, outboundMediaLimit+1))

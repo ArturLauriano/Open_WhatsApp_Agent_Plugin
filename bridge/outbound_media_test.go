@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"go.mau.fi/whatsmeow"
 	"os"
@@ -35,7 +34,7 @@ func zipDocumentFixture(t *testing.T, members ...string) []byte {
 
 func TestApprovedDocumentFormats(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("outbound staging is POSIX-only; see TestWindowsApprovedAttachmentFailsClosed")
+		t.Skip("POSIX mode fixture; see TestWindowsApprovedAttachmentACLAndHash")
 	}
 	const generic = "application/octet-stream"
 	types := "[Content_Types].xml"
@@ -81,7 +80,7 @@ func TestApprovedDocumentFormats(t *testing.T) {
 
 func TestApprovedMediaBytesBinding(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("outbound staging is POSIX-only; see TestWindowsApprovedAttachmentFailsClosed")
+		t.Skip("POSIX mode fixture; see TestWindowsApprovedAttachmentACLAndHash")
 	}
 	state := t.TempDir()
 	staging := filepath.Join(state, "outbound-staging")
@@ -167,17 +166,5 @@ func TestApprovedMediaRequest(t *testing.T) {
 	r2, e := claimOutbound(dir, q, "fixture-three")
 	if e != nil || r.Fingerprint == r2.Fingerprint {
 		t.Fatal("fingerprint did not bind mode")
-	}
-}
-
-func TestWindowsApprovedAttachmentFailsClosed(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("native Windows attachment policy")
-	}
-	if _, err := readApprovedAttachment(t.TempDir(), &approvedAttachment{}); !errors.Is(err, errWindowsAttachment) {
-		t.Fatalf("expected explicit rejection before opening staged files, got %v", err)
-	}
-	if data, err := readApprovedAttachment(t.TempDir(), nil); data != nil || err != nil {
-		t.Fatalf("text-only request must remain valid: %v", err)
 	}
 }

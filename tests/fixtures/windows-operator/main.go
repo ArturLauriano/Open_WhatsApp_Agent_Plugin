@@ -15,7 +15,7 @@ func main() {
 		os.Exit(2)
 	}
 	journal := os.Getenv("WDM_OUTBOUND_JOURNAL")
-	if filepath.Base(journal) != "outbound" || filepath.Dir(journal) != os.Getenv("WDM_TEST_ROOT") {
+	if filepath.Base(journal) != "outbound" || filepath.Dir(journal) != os.Getenv("WDM_TEST_ROOT") || os.Getenv("WDM_ON_DEMAND_ROOT") != os.Getenv("WDM_TEST_ROOT") {
 		os.Exit(3)
 	}
 	fmt.Printf("%s %x\n", os.Args[1], sha256.Sum256(data))

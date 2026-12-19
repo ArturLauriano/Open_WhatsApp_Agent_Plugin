@@ -1,6 +1,6 @@
-# Anexos sob demanda (instalação em nuvem)
+# Anexos sob demanda
 
-## Consultar um anexo
+## Consultar um anexo (Linux/nuvem)
 
 Somente quando o titular pedir a leitura. Use a CLI para localizar a conversa
 autorizada e o ID de uma mensagem de foto ou documento. Rode, com o mesmo
@@ -18,8 +18,36 @@ expiraram podem precisar ser encaminhados novamente como mensagem normal.
 
 ## Enviar um anexo
 
-Prepare uma cópia privada do arquivo final em `$WDM_STATE/outbound-staging`
-(pasta 0700, arquivo 0600; limite de 20 MiB). Não use links simbólicos.
+Prepare uma cópia privada do arquivo final na pasta `outbound-staging`
+dentro do diretório privado da instalação (limite de 20 MiB). Não use
+links simbólicos, junções ou arquivos sincronizados sob demanda.
+No Linux/nuvem use `$WDM_STATE/outbound-staging` (pasta 0700, arquivo 0600).
+No Windows nativo, execute num PowerShell não elevado da conta proprietária da instalação, crie
+a pasta dentro da raiz privada preparada pelo instalador e copie o
+arquivo para herdar as permissões dessa pasta. Não mova o original
+para lá. Somente a conta proprietária e SYSTEM podem ter permissão
+na pasta e no arquivo. O envio recusa permissões mais amplas.
+
+Exemplo no PowerShell da conta proprietária, antes de pedir aprovação:
+
+```powershell
+$root = Join-Path $env:LOCALAPPDATA 'WhatsAppDotMonitorOwner'
+$stage = Join-Path $root 'outbound-staging'
+New-Item -ItemType Directory -Path $stage -Force | Out-Null
+$source = 'C:\caminho-privado\arquivo.pdf'
+$target = Join-Path $stage 'arquivo.pdf'
+$inputFile = [IO.File]::OpenRead($source)
+try {
+    $out = [IO.File]::Open($target, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+    try { $inputFile.CopyTo($out) } finally { $out.Dispose() }
+} finally { $inputFile.Dispose() }
+(Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+```
+
+A cópia cria um arquivo novo, herda as permissões da pasta e falha se o nome já estiver em uso. Se a ponte recusar as permissões,
+não ignore a checagem: confirme que a raiz foi preparada pelo instalador
+da conta proprietária e use um arquivo novo, herdado da pasta privada.
+
 Mostre o arquivo exato, destinatário e legenda (inclusive se for vazia) ao
 titular; só com a aprovação explícita envie pelo fluxo de [envio aprovado](envio-aprovado.md).
 O JSON passado por stdin aceita `attachment` com `name` (nome exato do
