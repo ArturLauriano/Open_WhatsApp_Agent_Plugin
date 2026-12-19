@@ -11,7 +11,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Windows CI runs as the configured owner. Install the same inheritable ACL
+// Use the actual user SID as owner even on runners whose elevated token
+// defaults to the Administrators group as owner. Install the inheritable ACL
 // used by admin_setup.py instead of assuming the runner's temp ACL is private.
 func setTestAttachmentACL(t *testing.T, p string, directory, widened bool) {
 	t.Helper()
@@ -36,8 +37,8 @@ func setTestAttachmentACL(t *testing.T, p string, directory, widened bool) {
 		t.Fatal(err)
 	}
 	if err := windows.SetNamedSecurityInfo(p, windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil, nil, dacl, nil); err != nil {
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		user.User.Sid, nil, dacl, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -54,6 +55,24 @@ func TestWindowsApprovedAttachmentACLAndHash(t *testing.T) {
 	if err := os.WriteFile(file, data, 0600); err != nil {
 		t.Fatal(err)
 	}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(file, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION, user.User.Sid, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	folderHandle, err := openPrivateStaging(stage)
+	if err != nil {
+		t.Fatalf("private directory must open: %v", err)
+	}
+	folderHandle.Close()
+	fileHandle, err := openWindowsStaged(file, false)
+	if err != nil {
+		t.Fatalf("private inherited file must open: %v", err)
+	}
+	fileHandle.Close()
 	req := &approvedAttachment{Name: "synthetic.pdf", Mode: "document", SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
 	got, err := readApprovedAttachment(state, req)
 	if err != nil || got == nil || string(got.bytes) != string(data) || got.MIME != "application/pdf" {
@@ -74,6 +93,16 @@ func TestWindowsApprovedAttachmentACLAndHash(t *testing.T) {
 		t.Fatal("folder with an Everyone allow ACE was accepted")
 	}
 	setTestAttachmentACL(t, stage, true, false)
+	t.Run("hardlink", func(t *testing.T) {
+		link := filepath.Join(stage, "hardlink.pdf")
+		if err := os.Link(file, link); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(link)
+		if _, err := readApprovedAttachment(state, req); err == nil {
+			t.Fatal("attachment with multiple hard links was accepted")
+		}
+	})
 	t.Run("reparse point", func(t *testing.T) {
 		if err := os.Symlink(file, filepath.Join(stage, "alias.pdf")); err != nil {
 			t.Skipf("runner cannot create symbolic links: %v", err)

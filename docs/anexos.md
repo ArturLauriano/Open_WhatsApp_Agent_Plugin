@@ -22,7 +22,7 @@ Prepare uma cópia privada do arquivo final na pasta `outbound-staging`
 dentro do diretório privado da instalação (limite de 20 MiB). Não use
 links simbólicos, junções ou arquivos sincronizados sob demanda.
 No Linux/nuvem use `$WDM_STATE/outbound-staging` (pasta 0700, arquivo 0600).
-No Windows nativo, execute sob a conta proprietária da instalação, crie
+No Windows nativo, execute num PowerShell não elevado da conta proprietária da instalação, crie
 a pasta dentro da raiz privada preparada pelo instalador e copie o
 arquivo para herdar as permissões dessa pasta. Não mova o original
 para lá. Somente a conta proprietária e SYSTEM podem ter permissão
