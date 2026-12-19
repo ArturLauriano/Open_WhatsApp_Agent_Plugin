@@ -18,10 +18,12 @@ try {
         $cmd = 'powershell.exe -NoProfile -File "{0}" -Root "{1}" -Service {2} < "{3}"' -f $service, $root, $mode, $fixture
         $answer = & cmd.exe /d /c $cmd
         if ($LASTEXITCODE -ne 17 -or $answer -cne "$mode $expected") {
-            throw "Operator command failed to preserve input bytes or bridge exit status: $mode"
+            throw "Operator command failed to preserve input bytes or bridge exit status: $mode (bridge exit: $LASTEXITCODE)"
         }
     }
     if (Test-Path -LiteralPath (Join-Path $root 'logs')) { throw 'Operator data must not enter service logs' }
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }
+Write-Host 'Native Windows operator preserved input bytes and native exit codes.'
+exit 0
