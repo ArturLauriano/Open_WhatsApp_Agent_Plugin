@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([ValidateSet('bridge','worker','query','ondemand','panel','pair','recovery','directory','retry','mcp')][string]$Service,
+param([ValidateSet('bridge','worker','query','ondemand','panel','pair','recovery','directory','retry','mcp','send-approved','verify-recipient','verify-group')][string]$Service,
       [string]$Root = (Join-Path $env:LOCALAPPDATA 'WhatsAppDotMonitorOwner'))
 $ErrorActionPreference = 'Stop'
 $env:ALLOWLIST = Join-Path $Root 'policy/allowlist.json'
@@ -32,6 +32,17 @@ if ($Service -eq 'panel') {
     exit
 }
 if ($Service -in 'pair','directory') {
+    & .\bridge.exe $Service
+    exit $LASTEXITCODE
+}
+# Owner-only operator commands; pass the approved JSON to the bridge over stdin.
+# Keep payloads and interactive verification output out of service log files.
+if ($Service -in 'send-approved','verify-recipient','verify-group') {
+    if (-not [Console]::IsInputRedirected) {
+        throw 'Provide the operator request over redirected standard input.'
+    }
+    $env:WDM_ON_DEMAND_ROOT = $Root
+    $env:WDM_OUTBOUND_JOURNAL = Join-Path $Root 'outbound'
     & .\bridge.exe $Service
     exit $LASTEXITCODE
 }

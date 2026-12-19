@@ -1,0 +1,22 @@
+name: Windows operator
+on:
+  pull_request:
+  push:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  windows-operator:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: bridge/go.mod
+          cache-dependency-path: bridge/go.sum
+      - name: Compile and test shared bridge
+        working-directory: bridge
+        run: go test ./...
+      - name: Test native PowerShell operator entry point
+        shell: powershell
+        run: .\tests\test_windows_operator.ps1

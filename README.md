@@ -58,7 +58,7 @@ After linking, open the HTML panel and search for contacts or groups. Nothing is
 
 ## Send a message or attachment (optional)
 
-For Linux and cloud installations, an authorized operator can [send text, a PDF, or a photo after approval](docs/envio-aprovado.md). Confirm the exact recipient and content before each send. Sending uses a separate command and is not exposed through the query client or MCP. Automatic sending and outgoing voice notes are not included.
+For Linux, cloud, and native Windows installations, an authorized operator can [send text, a PDF, or a photo after approval](docs/envio-aprovado.md). Confirm the exact recipient and content before each send. Sending uses a separate command and is not exposed through the query client or MCP. Automatic sending and outgoing voice notes are not included.
 
 ## Architecture
 
