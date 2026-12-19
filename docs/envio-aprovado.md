@@ -34,7 +34,8 @@ powershell.exe -NoProfile -File "%LOCALAPPDATA%\WhatsAppDotMonitorOwner\app\serv
 `verify-recipient` lê o número do arquivo privado apontado por
 `WDM_PAIR_PHONE_FILE`. Nenhum desses modos envia mensagem.
 
-O Windows nativo aceita **somente texto**. O envio de anexos continua disponível
-no Linux/nuvem e é rejeitado no Windows antes de conectar ao WhatsApp. No Windows, o envio não inicia se outra ponte estiver usando a
+O Windows nativo aceita texto e anexos aprovados. Para anexos, prepare a cópia
+na [pasta privada de staging](anexos.md#enviar-um-anexo) antes de solicitar a
+aprovação. No Windows, o envio não inicia se outra ponte estiver usando a
 mesma instalação. No modo sob demanda, aguarde o término da sincronização; no
 modo contínuo, pare temporariamente o serviço da ponte antes do envio.
