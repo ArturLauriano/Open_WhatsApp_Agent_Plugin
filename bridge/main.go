@@ -152,6 +152,12 @@ func run() error {
 	}
 	pairByCode := mode == "pair-code" || mode == "pair-code-setup"
 	collect := mode != "pair-code-setup" && mode != "directory"
+	messagesDB := setting("MESSAGES_DB", "/source/messages.db")
+	releaseConnection, err := lockConnection(ctx, messagesDB)
+	if err != nil {
+		return err
+	}
+	defer releaseConnection()
 	session, err := sqlstore.New(ctx, "sqlite", setting("SESSION_DB", "/session/whatsapp.db")+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)", nil)
 	if err != nil {
 		return errors.New("cannot initialize session store")
@@ -163,7 +169,7 @@ func run() error {
 	}
 	client := whatsmeow.NewClient(device, nil)
 	defer client.Disconnect()
-	db, err := openMessages(setting("MESSAGES_DB", "/source/messages.db"))
+	db, err := openMessages(messagesDB)
 	if err != nil {
 		return errors.New("cannot initialize message store")
 	}

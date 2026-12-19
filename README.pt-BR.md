@@ -56,7 +56,7 @@ Depois do vínculo, abra o painel HTML no navegador, pesquise contatos e grupos 
 
 ## Enviar texto ou anexo (opcional)
 
-Na instalação Linux ou na nuvem, o operador autorizado pode [enviar texto, PDF ou foto com aprovação](docs/envio-aprovado.md). Confirme a conversa e o conteúdo exato antes de cada envio. A interface de consulta e o MCP são somente leitura; nenhum deles pode enviar. Não há envio automático nem de notas de voz.
+Na instalação Linux ou na nuvem, o operador autorizado pode [enviar texto, PDF ou foto com aprovação](docs/envio-aprovado.md). No Windows nativo, o operador da conta proprietária pode enviar texto aprovado, sem anexos. Confirme a conversa e o conteúdo exato antes de cada envio. A interface de consulta e o MCP são somente leitura; nenhum deles pode enviar. Não há envio automático nem de notas de voz.
 
 ## Arquitetura
 
