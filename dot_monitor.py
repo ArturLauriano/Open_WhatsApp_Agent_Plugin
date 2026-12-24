@@ -73,6 +73,7 @@ def main():
     sub.add_parser("health")
     sync = sub.add_parser("sync", help="start local synchronization")
     sync.add_argument("--wait", action="store_true")
+    sync.add_argument("--chat", help="request up to 50 earlier records for one authorized conversation")
     sub.add_parser("sync-status")
     for action in ("transcribe", "audio-status"):
         audio = sub.add_parser(action)

@@ -49,7 +49,7 @@ func openMessages(path string) (*sql.DB, error) {
 	tx, err := db.Begin()
 	if err == nil {
 		defer tx.Rollback()
-		_, err = tx.Exec(schema + journal)
+		_, err = tx.Exec(schema + journal + gapSchema)
 		if err == nil {
 			err = tx.Commit()
 		}
@@ -157,6 +157,9 @@ func save(db *sql.DB, evt *events.Message, jid, alias string) error {
 			return err
 		}
 	}
+	if err = resolveDecryptGap(tx, jid, evt.Info.ID); err != nil {
+		return err
+	}
 	_, err = tx.Exec("INSERT OR REPLACE INTO dot_meta VALUES('last_sync',?)", time.Now().UTC().Format(time.RFC3339))
 	if err != nil {
 		return err
@@ -201,6 +204,11 @@ func applyRevision(db *sql.DB, evt *events.Message, jid string, p *pb.ProtocolMe
 	}
 	if err != nil {
 		return err
+	}
+	if revoked {
+		if err = resolveDecryptGap(tx, jid, id); err != nil {
+			return err
+		}
 	}
 	_, err = tx.Exec("INSERT OR REPLACE INTO dot_meta VALUES('last_sync',?)", time.Now().UTC().Format(time.RFC3339))
 	if err != nil {

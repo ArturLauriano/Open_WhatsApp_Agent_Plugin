@@ -92,7 +92,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not controller:
                     return self.reply(409, {"error": "on-demand service disabled"})
                 state = (
-                    controller.start() if obj["action"] == "sync" else controller.state
+                    controller.start(obj.get("args", {})) if obj["action"] == "sync" else controller.state
                 )
                 return self.reply(200, {"sync": state})
             if obj["action"] in ("transcribe", "audio-status"):

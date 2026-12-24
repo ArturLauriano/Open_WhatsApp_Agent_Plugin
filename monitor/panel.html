@@ -47,7 +47,7 @@ const el = id => document.getElementById(id);
 const buttons = document.querySelectorAll('button');
 let directory = {}, selected = new Set(), busy = false, configured = false, defaultsApplied = false, stateLoaded = false, savedCount = 0, syncStatus;
 const isGroup = id => portable ? id[0] === 'g' : id.endsWith('@g.us');
-const names = {idle:'Aguardando solicitação',running:'Sincronizando…',completed:'Ciclo concluído',
+const names = {idle:'Aguardando solicitação',running:'Sincronizando…',completed:'Ciclo concluído (entrega observada)',partial:'Ciclo parcial. Há lacunas ou dados não confirmados.',
   time_limit:'Janela encerrada. Consulte os dados disponíveis e a fila.',failed:'Falha. Confira o pareamento e os logs.',
   empty_allowlist:'Selecione e salve pelo menos uma conversa.',interrupted:'Ciclo interrompido.'};
 function render(){
