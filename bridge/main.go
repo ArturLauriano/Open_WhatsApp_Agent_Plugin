@@ -179,7 +179,8 @@ func run() error {
 		return errors.New("cannot read device")
 	}
 	client := whatsmeow.NewClient(device, nil)
-	defer client.Disconnect()
+	releaseDelivery := func() {}
+	defer func() { client.Disconnect(); releaseDelivery() }()
 	client.SynchronousAck = true
 	// Never widen the retry scope to unrelated messages in the library cache.
 	client.PreRetryCallback = func(*events.Receipt, types.MessageID, int, *waE2E.Message) bool { return false }
@@ -190,7 +191,15 @@ func run() error {
 			return errors.New("private delivery tracker unavailable; nothing sent")
 		}
 		if tracker != nil {
-			tracker.bind(client, ctx)
+			release, bindErr := tracker.bind(client, ctx)
+			if bindErr != nil {
+				if mode == "send-approved" {
+					return errors.New("private delivery tracker busy; nothing sent")
+				}
+				tracker = nil
+			} else {
+				releaseDelivery = release
+			}
 		}
 	} else if mode == "send-approved" {
 		return errors.New("private send journal required; nothing sent")
