@@ -14,7 +14,7 @@ try {
     $body = '{"approval_id":"synthetic","phone":"12025550123","text":"' + [char]0x00E1 + '","attachment":{"name":"synthetic.pdf","mode":"document","sha256":"' + ('a' * 64) + '"}}'
     [IO.File]::WriteAllText($fixture, $body, [Text.UTF8Encoding]::new($false))
     $expected = (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant()
-    foreach ($mode in @('send-approved','verify-group')) {
+    foreach ($mode in @('send-approved','send-status','verify-group')) {
         $cmd = 'powershell.exe -NoProfile -File "{0}" -Root "{1}" -Service {2} < "{3}"' -f $service, $root, $mode, $fixture
         $answer = & cmd.exe /d /c $cmd
         if ($LASTEXITCODE -ne 17 -or $answer -cne "$mode $expected") {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -153,13 +154,16 @@ func checkGroup(info *types.GroupInfo, to, ownPN, ownLID types.JID, approvedName
 	return errors.New("linked account membership not verified; nothing sent")
 }
 
-func outbound(ctx context.Context, client *whatsmeow.Client, q approvedMessage, send bool, allowed map[string]string) error {
+func outbound(ctx context.Context, client *whatsmeow.Client, q approvedMessage, send bool, allowed map[string]string, tracker *deliveryTracker) error {
 	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
 	defer cancel()
 	if !client.WaitForConnection(30*time.Second) || !client.IsLoggedIn() {
 		return errors.New("linked device offline; nothing sent")
 	}
 	var to types.JID
+	var route []string
+	var recipients [][]string
+	own := jidStrings(client.Store.GetJID(), client.Store.GetLID())
 	if q.Group != "" {
 		var err error
 		to, err = groupDestination(q.Group, allowed)
@@ -172,6 +176,24 @@ func outbound(ctx context.Context, client *whatsmeow.Client, q approvedMessage, 
 		}
 		if err := checkGroup(info, to, client.Store.GetJID(), client.Store.GetLID(), q.GroupName); err != nil {
 			return err
+		}
+		route = jidStrings(to)
+		// Record original approved members only; group retries remain disabled.
+		for _, member := range info.Participants {
+			ids := jidStrings(member.JID, member.PhoneNumber, member.LID)
+			if len(ids) == 0 || sameAccount(ids, own) {
+				continue
+			}
+			duplicate := false
+			for _, prior := range recipients {
+				if sameAccount(prior, ids) {
+					duplicate = true
+					break
+				}
+			}
+			if !duplicate {
+				recipients = append(recipients, ids)
+			}
 		}
 		if !send {
 			return json.NewEncoder(os.Stdout).Encode(map[string]any{
@@ -186,6 +208,26 @@ func outbound(ctx context.Context, client *whatsmeow.Client, q approvedMessage, 
 		to, err = exactRecipient(q.Phone, found)
 		if err != nil {
 			return err
+		}
+		if send {
+			// The pinned library may translate a PN into an LID before sending.
+			// Capture only the server-verified pair returned by IsOnWhatsApp or
+			// GetUserInfo and persist it with this approval, not a caller alias.
+			lid := found[0].JID.ToNonAD()
+			if lid.Server != types.HiddenUserServer {
+				lid, err = client.Store.GetAltJID(ctx, to)
+				if err != nil || lid.IsEmpty() {
+					info, lookupErr := client.GetUserInfo(ctx, []types.JID{to})
+					if lookupErr == nil {
+						lid = info[to].LID
+					}
+				}
+			}
+			if lid.Server != types.HiddenUserServer {
+				lid = types.EmptyJID
+			}
+			route = jidStrings(to, lid)
+			recipients = [][]string{route}
 		}
 		if !send {
 			result := map[string]string{"status": "registered_exact_match"}
@@ -215,6 +257,32 @@ func outbound(ctx context.Context, client *whatsmeow.Client, q approvedMessage, 
 			return err
 		}
 	}
+	if tracker == nil {
+		return errors.New("private delivery tracker required; nothing sent")
+	}
+	retry := retryRecord{ApprovalID: rec.ApprovalID, MessageID: rec.MessageID, Chat: route, Own: own, Recipients: recipients, Group: q.Group != ""}
+	if !retry.Group && !to.IsBot() {
+		// SendMessage can add a reporting-token secret. Generate it beforehand
+		// when that feature is enabled, so the encrypted capsule contains the
+		// exact original protobuf, even if the process exits before server ACK.
+		if client.SendReportingTokens && message.GetMessageContextInfo().GetMessageSecret() == nil {
+			if message.MessageContextInfo == nil {
+				message.MessageContextInfo = &waE2E.MessageContextInfo{}
+			}
+			secret := make([]byte, 32)
+			if _, err := rand.Read(secret); err != nil {
+				return errors.New("message preparation failed; nothing sent")
+			}
+			message.MessageContextInfo.MessageSecret = secret
+		}
+		retry.Payload, err = proto.Marshal(message)
+		if err != nil {
+			return errors.New("cannot prepare protected retry payload; nothing sent")
+		}
+	}
+	if err := tracker.register(&retry); err != nil {
+		return errors.New("cannot persist protected delivery state; nothing sent")
+	}
 	response, err := client.SendMessage(ctx, to, message,
 		whatsmeow.SendRequestExtra{ID: types.MessageID(rec.MessageID), Timeout: 25 * time.Second})
 	if err != nil {
@@ -237,5 +305,17 @@ func outbound(ctx context.Context, client *whatsmeow.Client, q approvedMessage, 
 	if err != nil || cerr != nil {
 		return errors.New("WhatsApp accepted the message but receipt could not be saved; do not resend")
 	}
-	return json.NewEncoder(os.Stdout).Encode(rec)
+	// The bounded observation window can pick up immediate recipient or own-
+	// device protocol retries. Later connection cycles also process receipts.
+	// Server ACK is already durable: no waiting timeout can trigger a new send.
+	timer := time.NewTimer(receiptWait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	if err := outputOutboundStatus(dir, rec.ApprovalID); err != nil {
+		return errors.New("WhatsApp accepted the message but delivery status could not be read; do not resend")
+	}
+	return nil
 }
