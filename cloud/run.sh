@@ -61,7 +61,7 @@ PY
     exec "$bridge" "$action"
     ;;
   directory)
-    exec "$bridge" directory
+    exec flock -w 200 -E 75 "$WDM_STATE/whatsapp-connection.lock" "$bridge" directory
     ;;
   panel-browser)
     exec "$py" - <<'PYTHON'
@@ -81,9 +81,13 @@ except KeyboardInterrupt:
     pass
 PYTHON
     ;;
-  panel-export|panel-apply)
+  panel-export)
     shift
-    exec "$py" -m monitor.setup_panel "${action#panel-}" "$@"
+    exec flock -w 200 -E 75 "$WDM_STATE/whatsapp-connection.lock" "$py" -m monitor.setup_panel export "$@"
+    ;;
+  panel-apply)
+    shift
+    exec "$py" -m monitor.setup_panel apply "$@"
     ;;
   doctor)
     test -x "$bridge" || { echo 'Bridge not installed. Run bash cloud/install.sh.' >&2; exit 2; }
