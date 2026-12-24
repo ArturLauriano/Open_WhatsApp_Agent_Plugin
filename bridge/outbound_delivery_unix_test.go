@@ -193,3 +193,23 @@ func TestMissingApprovalMarkerPreventsRetry(t *testing.T) {
 		t.Fatal("payload recoverable without its approval marker")
 	}
 }
+
+func TestTrackerLockCannotBeAcquiredTwice(t *testing.T) {
+	tracker, _, _ := newTrackerFixture(t)
+	path := filepath.Join(tracker.cache, ".tracker.lock")
+	first, err := lockDeliveryFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second, err := lockDeliveryFile(path); err == nil {
+		second()
+		first()
+		t.Fatal("second tracker lock unexpectedly acquired")
+	}
+	first()
+	second, err := lockDeliveryFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second()
+}
