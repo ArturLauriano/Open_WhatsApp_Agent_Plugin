@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -21,6 +22,7 @@ import (
 	"github.com/mdp/qrterminal/v3"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -117,13 +119,22 @@ func run() error {
 		timer := time.AfterFunc(190*time.Second, cancel)
 		defer timer.Stop()
 	}
-	chatsAtStartup, err := policy()
-	if err != nil {
-		return errors.New("allowlist unavailable or invalid")
-	}
 	mode := "serve"
 	if len(os.Args) > 1 {
 		mode = os.Args[1]
+	}
+	// This owner-only status command reads the private journal; it never opens
+	// a WhatsApp connection, reads the message database or needs the allowlist.
+	if mode == "send-status" {
+		b, err := io.ReadAll(io.LimitReader(os.Stdin, 129))
+		if err != nil || len(b) > 128 {
+			return errors.New("expected exact approval ID")
+		}
+		return outputOutboundStatus(os.Getenv("WDM_OUTBOUND_JOURNAL"), strings.TrimSpace(string(b)))
+	}
+	chatsAtStartup, err := policy()
+	if err != nil {
+		return errors.New("allowlist unavailable or invalid")
 	}
 	attachmentMode := mode == "download-attachment"
 	if attachmentMode && (len(os.Args) != 4 || !jidPattern.MatchString(os.Args[2]) || !attachmentIDPattern.MatchString(os.Args[3])) {
@@ -169,6 +180,22 @@ func run() error {
 	}
 	client := whatsmeow.NewClient(device, nil)
 	defer client.Disconnect()
+	client.SynchronousAck = true
+	// Never widen the retry scope to unrelated messages in the library cache.
+	client.PreRetryCallback = func(*events.Receipt, types.MessageID, int, *waE2E.Message) bool { return false }
+	var tracker *deliveryTracker
+	if dir := os.Getenv("WDM_OUTBOUND_JOURNAL"); dir != "" {
+		tracker, err = openDeliveryTracker(dir, mode == "send-approved")
+		if err != nil && mode == "send-approved" {
+			return errors.New("private delivery tracker unavailable; nothing sent")
+		}
+		if tracker != nil {
+			tracker.bind(client, ctx)
+		}
+	} else if mode == "send-approved" {
+		return errors.New("private send journal required; nothing sent")
+	}
+
 	db, err := openMessages(messagesDB)
 	if err != nil {
 		return errors.New("cannot initialize message store")
@@ -193,7 +220,6 @@ func run() error {
 		}
 		return ""
 	}
-	client.SynchronousAck = true
 	var offline atomic.Bool
 	client.AddEventHandlerWithSuccessStatus(func(event any) bool {
 		switch v := event.(type) {
@@ -335,7 +361,7 @@ func run() error {
 		return errors.New("connect failed")
 	}
 	if outboundMode {
-		return outbound(ctx, client, outboundRequest, mode == "send-approved", chatsAtStartup)
+		return outbound(ctx, client, outboundRequest, mode == "send-approved", chatsAtStartup, tracker)
 	}
 	if mode == "directory" {
 		if !client.WaitForConnection(30 * time.Second) {
