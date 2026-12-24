@@ -10,6 +10,7 @@ if [[ $WDM_STATE != /* ]]; then
 fi
 
 export WDM_ON_DEMAND_ROOT="$WDM_STATE"
+export WDM_OUTBOUND_JOURNAL="$WDM_STATE/outbound"
 export ALLOWLIST="$WDM_STATE/policy/allowlist.json"
 export SESSION_DB="$WDM_STATE/session/whatsapp.db"
 export MESSAGES_DB="$WDM_STATE/source/messages.db"
@@ -101,8 +102,10 @@ print(f"Local prerequisites OK. Authorized chats: {len(policy())}. WhatsApp not 
 PY
     ;;
   send-approved|verify-recipient|verify-group)
-    export WDM_OUTBOUND_JOURNAL="$WDM_STATE/outbound"
     exec flock -w 200 -E 75 "$WDM_STATE/whatsapp-connection.lock" "$bridge" "$action"
+    ;;
+  send-status)
+    exec "$bridge" "$action"
     ;;
   download-attachment)
     shift
@@ -117,7 +120,7 @@ PY
     exec "$py" dot_monitor.py "$@"
     ;;
   *)
-    echo "Usage: $0 init | pair-code | pair-code-setup | directory | doctor | panel-export PATH | panel-apply PATH | send-approved | verify-recipient | verify-group | download-attachment CHAT ID | gateway | cli [args ...]" >&2
+    echo "Usage: $0 init | pair-code | pair-code-setup | directory | doctor | panel-export PATH | panel-apply PATH | send-approved | send-status | verify-recipient | verify-group | download-attachment CHAT ID | gateway | cli [args ...]" >&2
     exit 2
     ;;
 esac
