@@ -561,7 +561,14 @@ func (t *deliveryTracker) deleteChat(chat types.JID, own []string) {
 	}
 }
 
-func (t *deliveryTracker) bind(client *whatsmeow.Client, ctx context.Context) {
+func (t *deliveryTracker) bind(client *whatsmeow.Client, ctx context.Context) (func(), error) {
+	release, err := lockDeliveryFile(filepath.Join(t.cache, ".tracker.lock"))
+	if err != nil {
+		return nil, err
+	}
+	// Cancel the cleanup goroutine and wait for it before unlocking the cache.
+	cleanupCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
 	own := func() []string { return jidStrings(client.Store.GetJID(), client.Store.GetLID()) }
 	client.GetMessageForRetry = func(requester, chat types.JID, id types.MessageID) *waE2E.Message {
 		return t.messageForRetry(requester, chat, id, own())
@@ -590,17 +597,19 @@ func (t *deliveryTracker) bind(client *whatsmeow.Client, ctx context.Context) {
 	})
 	t.cleanup()
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(5 * time.Minute)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-cleanupCtx.Done():
 				return
 			case <-ticker.C:
 				t.cleanup()
 			}
 		}
 	}()
+	return func() { stop(); <-done; release() }, nil
 }
 
 func loadOutboundStatus(dir, id string) (outboundReceipt, deliveryStatus, error) {
