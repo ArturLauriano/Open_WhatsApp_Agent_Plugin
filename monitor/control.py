@@ -14,6 +14,48 @@ from .db import JID, database, initialize, policy, secret
 from .worker import AudioConfigurationError, bridge, sync, whisper_model_class
 
 
+def sync_diagnostics(health, targeted):
+    """Reject incomplete diagnostics (e.g. an older installed bridge)."""
+    backfill = health.get("backfill")
+    status = backfill.get("status") if isinstance(backfill, dict) else None
+    records = backfill.get("received_records") if isinstance(backfill, dict) else None
+    unresolved = health.get("unresolved_decryptions")
+    errors = health.get("processing_errors")
+    valid_counts = (
+        all(type(x) is int and x >= 0 for x in (unresolved, errors, records))
+        and records <= 50
+        and (status != "response_received" or records > 0)
+    )
+    valid_status = status in {
+        "not_requested", "pending", "waiting", "response_received",
+        "empty_response", "no_anchor", "no_response", "unconfirmed_response", "partial_response",
+        "request_failed", "unavailable",
+    }
+    available = valid_counts and valid_status and (targeted == (status != "not_requested"))
+    if not available:
+        return {
+            "unresolved_decryptions": None, "processing_errors": None,
+            "backfill": {"status": "unsupported" if targeted else "not_requested",
+                         "received_records": None},
+            "diagnostics_available": False,
+        }
+    return {
+        "unresolved_decryptions": unresolved, "processing_errors": errors,
+        "backfill": {"status": status, "received_records": records},
+        "diagnostics_available": True,
+    }
+
+
+def is_partial(diagnostics):
+    return (
+        not diagnostics["diagnostics_available"]
+        or bool(diagnostics["unresolved_decryptions"])
+        or bool(diagnostics["processing_errors"])
+        or bool(diagnostics.get("unindexed_records"))
+        or diagnostics["backfill"]["status"] not in ("not_requested", "response_received")
+    )
+
+
 def replace_json(path, data):
     staging = path.with_suffix(".tmp")
     staging.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
@@ -38,6 +80,7 @@ class Controller:
         )
         self.stop = threading.Event()
         self.task = None
+        self.backfill_chat = None
         self.next_run = time.monotonic() + 3600
         with closing(database()) as db:
             initialize(db)
@@ -55,12 +98,26 @@ class Controller:
                 if self.hourly() and time.monotonic() >= self.next_run:
                     self.start()
 
-    def start(self):
+    def start(self, args=None):
+        if args is None:
+            args = {}
+        if not isinstance(args, dict) or set(args) - {"chat"}:
+            raise ValueError("invalid sync arguments")
+        chat = args.get("chat")
+        if "chat" in args and (
+            not isinstance(chat, str) or not JID.fullmatch(chat) or chat not in policy()
+        ):
+            raise ValueError("history request unavailable")
         with self.lock:
-            if not self.stop.is_set() and self.state["status"] != "running":
+            if self.state["status"] == "running":
+                if chat is not None and chat != self.backfill_chat:
+                    raise ValueError("another sync is already running; wait for it to finish")
+                return dict(self.state)
+            if not self.stop.is_set():
+                self.backfill_chat = chat
                 self.state = {"status": "running", "started": time.time()}
                 self.next_run = time.monotonic() + 3600
-                self.task = threading.Thread(target=self.run, daemon=True)
+                self.task = threading.Thread(target=self.run, args=(chat,), daemon=True)
                 self.task.start()
             return dict(self.state)
 
@@ -131,12 +188,19 @@ class Controller:
                 "retry_after": row["available"] if status == "retry" else None,
             }
 
-    def run(self):
+    def run(self, backfill_chat=None):
         children = []
         result = "failed"
+        targeted = backfill_chat is not None
+        diagnostics = sync_diagnostics({}, targeted)
         try:
-            if not policy():
+            allowed = policy()
+            if not allowed:
                 result = "empty_allowlist"
+                return
+            if targeted and backfill_chat not in allowed:
+                diagnostics["backfill"]["status"] = "unavailable"
+                result = "partial"
                 return
             with closing(database()) as db, db:
                 db.execute(
@@ -152,13 +216,17 @@ class Controller:
                 log = self.root / "logs" / f"batch-{name}.log"
                 if log.exists() and log.stat().st_size > 5 * 1024 * 1024:
                     log.replace(log.with_suffix(".old"))
+                env = {**os.environ, "WDM_BOUNDED_CYCLE": "1"}
+                env.pop("WDM_BACKFILL_CHAT", None)
+                if targeted and name == "bridge":
+                    env["WDM_BACKFILL_CHAT"] = backfill_chat
                 with log.open("ab") as stream:
                     children.append(
                         subprocess.Popen(
                             cmd,
                             stdout=stream,
                             stderr=stream,
-                            env={**os.environ, "WDM_BOUNDED_CYCLE": "1"},
+                            env=env,
                         )
                     )
             deadline = time.monotonic() + 180
@@ -186,12 +254,16 @@ class Controller:
                         and indexed.get("index_idle") == "1"
                         and time.time() - float(indexed.get("heartbeat", 0)) < 10
                     )
-                    if ready and not active:
+                    diagnostics = sync_diagnostics(health, targeted)
+                    # Explicit history requests must wait for a response or
+                    # terminal diagnostic; a quiet index alone is insufficient.
+                    if ready and not active and diagnostics["backfill"]["status"] not in ("pending", "waiting"):
                         seq = db.execute("SELECT max(seq) FROM outbox").fetchone()[0]
-                        if stable is None or stable[0] != seq:
-                            stable = (seq, time.monotonic())
+                        fingerprint = (seq, diagnostics)
+                        if stable is None or stable[0] != fingerprint:
+                            stable = (fingerprint, time.monotonic())
                         elif time.monotonic() - stable[1] >= 15:
-                            result = "completed"
+                            result = "partial" if is_partial(diagnostics) else "completed"
                             return
                     else:
                         stable = None
@@ -210,9 +282,28 @@ class Controller:
                             database(os.environ["MESSAGES_DB"], readonly=True)
                         ) as source,
                     ):
-                        # Catch records committed after the worker's last polling pass.
-                        while sync(db, source, policy()):
+                        # Catch records committed after the worker's last polling pass,
+                        # including late decrypt failures/recoveries before disconnect.
+                        allowed = policy()
+                        while sync(db, source, allowed):
                             pass
+                        allowed_keys = json.dumps(list(allowed))
+                        try:
+                            diagnostics["unresolved_decryptions"] = source.execute(
+                                """SELECT count(*) FROM dot_decrypt_gaps WHERE stamp>=?
+                                AND chat_jid IN (SELECT value FROM json_each(?))""",
+                                (int(time.time()) - 7 * 86400, allowed_keys),
+                            ).fetchone()[0]
+                        except sqlite3.OperationalError:
+                            diagnostics["diagnostics_available"] = False
+                        diagnostics["unindexed_records"] = db.execute(
+                            "SELECT count(*) FROM index_errors WHERE chat IN (SELECT value FROM json_each(?))",
+                            (allowed_keys,),
+                        ).fetchone()[0]
+                        if targeted and backfill_chat not in allowed:
+                            diagnostics["backfill"]["status"] = "unavailable"
+                        if result in ("completed", "partial"):
+                            result = "partial" if is_partial(diagnostics) else "completed"
                         last = source.execute(
                             "SELECT value FROM dot_meta WHERE key='last_sync'"
                         ).fetchone()
@@ -235,7 +326,15 @@ class Controller:
                 except (OSError, ValueError, KeyError, sqlite3.Error):
                     result = "failed"
             with self.lock:
-                self.state = {**self.state, "status": result, "finished": time.time()}
+                if diagnostics["backfill"]["status"] in ("pending", "waiting"):
+                    diagnostics["backfill"]["status"] = (
+                        "partial_response" if diagnostics["backfill"]["received_records"] else "no_response"
+                    )
+                self.state = {
+                    **self.state, "status": result, "finished": time.time(),
+                    "coverage": "observed_delivery_only", "diagnostics": diagnostics,
+                }
+                self.backfill_chat = None
                 replace_json(self.last_cycle, self.state)
 
     def panel(self, action, data):

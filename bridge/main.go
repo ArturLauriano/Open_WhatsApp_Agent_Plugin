@@ -53,10 +53,24 @@ func loadPairPhone() (string, error) {
 	return phone, nil
 }
 
-func workerAPI(client *whatsmeow.Client, db *sql.DB, token string, offline *atomic.Bool) http.Handler {
+func workerAPI(client *whatsmeow.Client, db *sql.DB, token string, offline *atomic.Bool, syncState *syncDiagnostics) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]bool{"connected": client.IsConnected() && client.IsLoggedIn(), "offline_ready": offline.Load()})
+		allowed, err := policy()
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		count, err := unresolvedDecryptions(db, allowed, time.Now())
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		backfill, failures := syncState.snapshot()
+		json.NewEncoder(w).Encode(map[string]any{
+			"connected": client.IsConnected() && client.IsLoggedIn(), "offline_ready": offline.Load(),
+			"unresolved_decryptions": count, "processing_errors": failures, "backfill": backfill,
+		})
 	})
 	mux.HandleFunc("POST /audio", func(w http.ResponseWriter, r *http.Request) {
 		var q struct {
@@ -162,7 +176,15 @@ func run() error {
 		return errors.New("expected serve, pair, pair-code, pair-code-setup or directory")
 	}
 	pairByCode := mode == "pair-code" || mode == "pair-code-setup"
-	collect := mode != "pair-code-setup" && mode != "directory"
+	// A directory lookup on an already configured installation also receives
+	// pending messages. Preserve authorized deliveries instead of acknowledging
+	// and discarding them. Initial setup with an empty policy still collects none.
+	collect := collectConfiguredMessages(mode, len(chatsAtStartup) != 0)
+	backfillChat := os.Getenv("WDM_BACKFILL_CHAT")
+	if backfillChat != "" && (mode != "serve" || chatsAtStartup[backfillChat] == "") {
+		return errors.New("history request unavailable")
+	}
+	syncState := newSyncDiagnostics(backfillChat)
 	messagesDB := setting("MESSAGES_DB", "/source/messages.db")
 	releaseConnection, err := lockConnection(ctx, messagesDB)
 	if err != nil {
@@ -179,6 +201,11 @@ func run() error {
 		return errors.New("cannot read device")
 	}
 	client := whatsmeow.NewClient(device, nil)
+	db, err := openMessages(messagesDB)
+	if err != nil {
+		return errors.New("cannot initialize message store")
+	}
+	defer db.Close()
 	releaseDelivery := func() {}
 	defer func() { client.Disconnect(); releaseDelivery() }()
 	client.SynchronousAck = true
@@ -204,12 +231,6 @@ func run() error {
 	} else if mode == "send-approved" {
 		return errors.New("private send journal required; nothing sent")
 	}
-
-	db, err := openMessages(messagesDB)
-	if err != nil {
-		return errors.New("cannot initialize message store")
-	}
-	defer db.Close()
 	if attachmentMode {
 		if device.ID == nil {
 			return errors.New("pairing required")
@@ -229,6 +250,19 @@ func run() error {
 		}
 		return ""
 	}
+	acceptInfo := func(info types.MessageInfo, chats map[string]string) string {
+		j := accept(info.Chat, chats)
+		if j == "" && (info.Chat.Server == types.HiddenUserServer || info.Chat.Server == types.DefaultUserServer) {
+			alternate := info.SenderAlt
+			if info.IsFromMe {
+				alternate = info.RecipientAlt
+			}
+			if !alternate.IsEmpty() {
+				j = accept(alternate, chats)
+			}
+		}
+		return j
+	}
 	var offline atomic.Bool
 	client.AddEventHandlerWithSuccessStatus(func(event any) bool {
 		switch v := event.(type) {
@@ -242,33 +276,43 @@ func run() error {
 			log.Print("disconnected")
 		case *events.OfflineSyncCompleted:
 			offline.Store(true)
-		case *events.Message, *events.HistorySync:
+		case *events.Message, *events.HistorySync, *events.UndecryptableMessage:
 			if !collect {
 				return true
 			}
 			chats, e := policy()
 			if e != nil {
+				syncState.processingFailed()
 				log.Print("invalid policy")
 				return false
 			}
 			switch m := v.(type) {
-			case *events.Message:
-				j := accept(m.Info.Chat, chats)
-				if j == "" && (m.Info.Chat.Server == types.HiddenUserServer || m.Info.Chat.Server == types.DefaultUserServer) {
-					alternate := m.Info.SenderAlt
-					if m.Info.IsFromMe {
-						alternate = m.Info.RecipientAlt
-					}
-					if !alternate.IsEmpty() {
-						j = accept(alternate, chats)
+			case *events.UndecryptableMessage:
+				// View-once and explicitly unavailable/hidden events are not
+				// recoverable user messages and must never be requested.
+				if m.UnavailableType == events.UnavailableTypeUnknown &&
+					m.DecryptFailMode != events.DecryptFailHide {
+					if j := acceptInfo(m.Info, chats); j != "" {
+						if err := recordDecryptGap(db, j, m.Info, time.Now()); err != nil {
+							syncState.processingFailed()
+							// Diagnostic persistence must never suppress the
+							// library's decryption retry request.
+							log.Print("decrypt diagnostics persistence failed")
+						}
 					}
 				}
-				if j != "" {
+			case *events.Message:
+				if j := acceptInfo(m.Info, chats); j != "" {
 					e = save(db, m, j, chats[j])
+					if e == nil {
+						e = resolveDecryptGap(db, j, m.Info.ID)
+					}
 				}
 			case *events.HistorySync:
 				received, eligible := 0, 0
-				cutoff := uint64(time.Now().Add(-7 * 24 * time.Hour).Unix())
+				syncState.observeHistory(m, "", nil) // correlated no-history responses
+				now := time.Now()
+				cutoff := uint64(now.Add(-recentHistoryWindow).Unix())
 				for _, conv := range m.Data.GetConversations() {
 					received += len(conv.GetMessages())
 					jid, err := types.ParseJID(conv.GetID())
@@ -276,22 +320,40 @@ func run() error {
 						continue
 					}
 					j := accept(jid, chats)
-					if j == "" {
+					if j == "" || !syncState.permitsHistoryConversation(m, j) {
 						continue
 					}
+					var persisted []types.MessageInfo
 					for _, raw := range conv.GetMessages() {
 						webMessage := raw.GetMessage()
-						if webMessage == nil || webMessage.GetMessageTimestamp() < cutoff {
+						if webMessage == nil || webMessage.GetMessageTimestamp() < cutoff || webMessage.GetMessageTimestamp() > uint64(now.Unix()) {
 							continue
 						}
 						eligible++
 						msg, err := client.ParseWebMessage(jid, webMessage)
 						if err != nil {
+							syncState.processingFailed()
 							continue
 						}
 						if e = save(db, msg, j, chats[j]); e != nil {
 							break
 						}
+						if e = resolveDecryptGap(db, j, msg.Info.ID); e != nil {
+							break
+						}
+						if syncState.observesChat(m, j) {
+							var found bool
+							found, e = syncState.storedRecord(db, j, msg.Info)
+							if e != nil {
+								break
+							}
+							if found {
+								persisted = append(persisted, msg.Info)
+							}
+						}
+					}
+					if e == nil {
+						syncState.observeHistory(m, j, persisted)
 					}
 					if e != nil {
 						break
@@ -300,6 +362,7 @@ func run() error {
 				log.Printf("history batch %s: %d received, %d in authorized chats within seven days", m.Data.GetSyncType(), received, eligible)
 			}
 			if e != nil {
+				syncState.processingFailed()
 				log.Print("message persistence failed")
 				return false
 			}
@@ -412,8 +475,17 @@ func run() error {
 	if err != nil || len(token) < 32 {
 		return errors.New("bridge secret unavailable")
 	}
-	srv := http.Server{Addr: setting("BRIDGE_BIND", "127.0.0.1:8091"), Handler: workerAPI(client, db, token, &offline), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 100 * time.Second}
+	srv := http.Server{Addr: setting("BRIDGE_BIND", "127.0.0.1:8091"), Handler: workerAPI(client, db, token, &offline, syncState), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 100 * time.Second}
 	go func() { <-ctx.Done(); srv.Close() }()
+	historyDone := make(chan struct{})
+	go func() {
+		defer close(historyDone)
+		syncState.requestHistory(ctx, client, db, offline.Load)
+	}()
+	defer func() {
+		cancel()
+		<-historyDone
+	}()
 	log.Print("worker interface ready")
 	err = srv.ListenAndServe()
 	if errors.Is(err, http.ErrServerClosed) {

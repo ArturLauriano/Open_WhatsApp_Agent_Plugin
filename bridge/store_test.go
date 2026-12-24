@@ -65,7 +65,7 @@ func TestPrivateBridge(t *testing.T) {
 	}
 	client := whatsmeow.NewClient(device, nil)
 	var db *sql.DB
-	api := workerAPI(client, db, "secret", &atomic.Bool{})
+	api := workerAPI(client, db, "secret", &atomic.Bool{}, newSyncDiagnostics(""))
 	for _, tcase := range []struct {
 		path, body, token string
 		status            int
