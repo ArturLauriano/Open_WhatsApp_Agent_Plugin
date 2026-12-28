@@ -4,20 +4,24 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -154,7 +158,44 @@ func checkGroup(info *types.GroupInfo, to, ownPN, ownLID types.JID, approvedName
 	return errors.New("linked account membership not verified; nothing sent")
 }
 
-func outbound(ctx context.Context, client *whatsmeow.Client, q approvedMessage, send bool, allowed map[string]string, tracker *deliveryTracker) error {
+// On a confirmed server ACK, archive only under a currently authorized
+// destination from the server-verified send route. This does not prove
+// recipient delivery or grant authority to archive an unrelated conversation.
+func persistAcceptedOutbound(db *sql.DB, route []string, own types.JID, message *waE2E.Message, receipt outboundReceipt, allowed map[string]string) error {
+	if receipt.Status != "accepted_by_whatsapp" {
+		return nil
+	}
+	var target string
+	for _, j := range route {
+		if allowed[j] == "" {
+			continue
+		}
+		if target == "" {
+			target = j
+		}
+		var known bool
+		if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM messages WHERE chat_jid=? AND id=?) OR EXISTS(SELECT 1 FROM dot_revisions WHERE chat_jid=? AND id=?)", j, receipt.MessageID, j, receipt.MessageID).Scan(&known); err != nil {
+			return err
+		}
+		if known {
+			target = j
+			break
+		}
+	}
+	if target == "" {
+		return nil
+	}
+	jid, err := types.ParseJID(target)
+	if err != nil {
+		return err
+	}
+	return save(db, &events.Message{Info: types.MessageInfo{
+		MessageSource: types.MessageSource{Chat: jid, Sender: own.ToNonAD(), IsFromMe: true},
+		ID:            receipt.MessageID, Timestamp: receipt.Timestamp,
+	}, Message: message}, target, allowed[target])
+}
+
+func outbound(ctx context.Context, client *whatsmeow.Client, db *sql.DB, archiveMu *sync.Mutex, q approvedMessage, send bool, allowed map[string]string, tracker *deliveryTracker) error {
 	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
 	defer cancel()
 	if !client.WaitForConnection(30*time.Second) || !client.IsLoggedIn() {
@@ -305,6 +346,18 @@ func outbound(ctx context.Context, client *whatsmeow.Client, q approvedMessage, 
 	if err != nil || cerr != nil {
 		return errors.New("WhatsApp accepted the message but receipt could not be saved; do not resend")
 	}
+	archiveMu.Lock()
+	// Capture server-accepted outgoing content in the ordinary scoped
+	// message store even when the device does not echo it. Failure here
+	// must never change the already-accepted send into a retryable send.
+	if current, policyErr := policy(); policyErr == nil {
+		if persistErr := persistAcceptedOutbound(db, route, client.Store.GetJID(), message, rec, current); persistErr != nil {
+			log.Print("accepted outbound message archive failed; do not resend")
+		}
+	} else {
+		log.Print("accepted outbound message archive policy unavailable; do not resend")
+	}
+	archiveMu.Unlock()
 	// The bounded observation window can pick up immediate recipient or own-
 	// device protocol retries. Later connection cycles also process receipts.
 	// Server ACK is already durable: no waiting timeout can trigger a new send.

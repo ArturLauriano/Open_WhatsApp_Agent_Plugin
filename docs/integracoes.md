@@ -22,7 +22,7 @@ O serviço `query` publica a porta 8790 apenas em loopback. A porta privada 8091
 
 ## MCP Streamable HTTP com OAuth
 
-As quatro ferramentas são `chats`, `messages`, `context` e `health`. Usam a mesma validação e projeção da CLI e são anunciadas como leitura. O recurso HTTP em `/mcp` exige access token JWT RS256 assinado por um emissor configurado. Verifica assinatura, expiração, issuer, audience, subject do proprietário e scope `whatsapp.read`. O SDK fornece metadados de recurso protegido e desafio de autenticação. A credencial local da CLI é independente do OAuth.
+As cinco ferramentas são `chats`, `messages`, `context`, `health` e `coverage` (registros observados por JID exato; não prova de cobertura integral). Usam a mesma validação e projeção da CLI e são anunciadas como leitura. O recurso HTTP em `/mcp` exige access token JWT RS256 assinado por um emissor configurado. Verifica assinatura, expiração, issuer, audience, subject do proprietário e scope `whatsapp.read`. O SDK fornece metadados de recurso protegido e desafio de autenticação. A credencial local da CLI é independente do OAuth.
 
 Para habilitar, use um servidor de autorização OAuth sob seu controle ou já disponível. Ele deve fornecer discovery, fluxo de autorização compatível com o cliente (incluindo PKCE), access tokens RS256 e o scope solicitado. Registre o cliente e o redirect URI que o ChatGPT indicar, conforme as regras do emissor. Configure o **access token** com audiência igual à URL completa de `/mcp` e subject do proprietário. Exporte apenas a chave pública PEM do emissor para `$env:WDM_CONFIG\oauth-public.pem`. Rotacione essa chave e reinicie o serviço quando o emissor trocar a chave de assinatura.
 

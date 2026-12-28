@@ -118,11 +118,17 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                                     tools = (await session.list_tools()).tools
                                     self.assertEqual(
                                         {t.name for t in tools},
-                                        {"health", "messages", "context", "chats"},
+                                        {"health", "messages", "context", "chats", "coverage"},
                                     )
                                     self.assertTrue(
                                         all(t.annotations.readOnlyHint for t in tools)
                                     )
+                                    reply = await session.call_tool("coverage", {"chat":"123@g.us"})
+                                    self.assertFalse(reply.isError)
+                                    self.assertIn("unverified", reply.content[0].text)
+                                    reply = await session.call_tool("coverage", {"chat":"999@g.us"})
+                                    self.assertFalse(reply.isError)
+                                    self.assertIn("unavailable", reply.content[0].text)
                                     reply = await session.call_tool(
                                         "chats", {"kind": "group"}
                                     )

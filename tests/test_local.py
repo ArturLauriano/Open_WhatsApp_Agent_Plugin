@@ -70,6 +70,24 @@ class LocalTest(unittest.TestCase):
     def search(self, action="messages", **args):
         return query.query(action, args)["result"]
 
+    def test_coverage_exact_chat_and_unverified_boundaries(self):
+        # Two contacts of the same name must never collapse into one.
+        same_name = "12345@lid"
+        self.set_chats({CONTACT:"Same name", same_name:"Same name", GROUP:"Equipe"})
+        result = self.search("coverage", chat=CONTACT)
+        self.assertEqual(result, {
+            "chat": CONTACT, "status": "unverified", "messages": 2,
+            "oldest": "2026-12-01T12:00:00.000000+00:00",
+            "newest": "2026-12-01T12:00:00.000000+00:00",
+        })
+        self.assertEqual(self.search("coverage", chat=same_name), {
+            "chat": same_name, "status": "unverified", "messages": 0,
+            "oldest": None, "newest": None,
+        })
+        self.assertEqual(self.search("coverage", chat=DENIED), {"status": "unavailable"})
+        self.assertEqual(self.search("coverage", chat="Same name"), {"status": "unavailable"})
+        self.assertEqual(self.search("coverage"), {"status": "unavailable"})
+
     def test_import_duplicates_and_fts(self):
         self.assertEqual(self.sync(), 0)
         self.insert(GROUP, "one", "Orçamento da equipe", "audio")

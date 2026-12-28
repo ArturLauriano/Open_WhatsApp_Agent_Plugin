@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import threading
 import time
 from contextlib import closing
 from pathlib import Path
+from datetime import datetime, timezone
 
 from .db import JID, database, initialize, policy, secret
 from .worker import AudioConfigurationError, bridge, sync, whisper_model_class
@@ -19,11 +21,12 @@ def sync_diagnostics(health, targeted):
     backfill = health.get("backfill")
     status = backfill.get("status") if isinstance(backfill, dict) else None
     records = backfill.get("received_records") if isinstance(backfill, dict) else None
+    observed = backfill.get("observed_records", records) if isinstance(backfill, dict) else None
     unresolved = health.get("unresolved_decryptions")
     errors = health.get("processing_errors")
     valid_counts = (
-        all(type(x) is int and x >= 0 for x in (unresolved, errors, records))
-        and records <= 50
+        all(type(x) is int and x >= 0 for x in (unresolved, errors, records, observed))
+        and records <= observed <= 50
         and (status != "response_received" or records > 0)
     )
     valid_status = status in {
@@ -32,17 +35,28 @@ def sync_diagnostics(health, targeted):
         "request_failed", "unavailable",
     }
     available = valid_counts and valid_status and (targeted == (status != "not_requested"))
+    build = health.get("build")
+    provenance = {}
+    if isinstance(build, dict):
+        protocol = build.get("history_protocol")
+        if type(protocol) is int and protocol > 0:
+            provenance["history_protocol"] = protocol
+        revision = build.get("revision")
+        if isinstance(revision, str) and re.fullmatch("[0-9a-f]{40,64}", revision):
+            provenance["revision"] = revision
+        if type(build.get("modified")) is bool:
+            provenance["modified"] = build["modified"]
     if not available:
         return {
             "unresolved_decryptions": None, "processing_errors": None,
             "backfill": {"status": "unsupported" if targeted else "not_requested",
-                         "received_records": None},
-            "diagnostics_available": False,
+                         "received_records": None, "observed_records": None},
+            "diagnostics_available": False, "bridge_build": provenance,
         }
     return {
         "unresolved_decryptions": unresolved, "processing_errors": errors,
-        "backfill": {"status": status, "received_records": records},
-        "diagnostics_available": True,
+        "backfill": {"status": status, "received_records": records, "observed_records": observed},
+        "diagnostics_available": True, "bridge_build": provenance,
     }
 
 
@@ -81,6 +95,7 @@ class Controller:
         self.stop = threading.Event()
         self.task = None
         self.backfill_chat = None
+        self.backfill_anchor = None
         self.next_run = time.monotonic() + 3600
         with closing(database()) as db:
             initialize(db)
@@ -101,23 +116,30 @@ class Controller:
     def start(self, args=None):
         if args is None:
             args = {}
-        if not isinstance(args, dict) or set(args) - {"chat"}:
+        if not isinstance(args, dict) or set(args) - {"chat", "anchor_id"}:
             raise ValueError("invalid sync arguments")
         chat = args.get("chat")
         if "chat" in args and (
             not isinstance(chat, str) or not JID.fullmatch(chat) or chat not in policy()
         ):
             raise ValueError("history request unavailable")
+        anchor = args.get("anchor_id")
+        if "anchor_id" in args and (
+            chat is None or not isinstance(anchor, str) or
+            not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", anchor)
+        ):
+            raise ValueError("invalid anchor ID")
         with self.lock:
             if self.state["status"] == "running":
-                if chat is not None and chat != self.backfill_chat:
+                if chat is not None and (chat != self.backfill_chat or anchor != self.backfill_anchor):
                     raise ValueError("another sync is already running; wait for it to finish")
                 return dict(self.state)
             if not self.stop.is_set():
                 self.backfill_chat = chat
-                self.state = {"status": "running", "started": time.time()}
+                self.backfill_anchor = anchor
+                self.state = {"status": "running", "started": time.time(), "coverage": "observed_delivery_only"}
                 self.next_run = time.monotonic() + 3600
-                self.task = threading.Thread(target=self.run, args=(chat,), daemon=True)
+                self.task = threading.Thread(target=self.run, args=(chat, anchor), daemon=True)
                 self.task.start()
             return dict(self.state)
 
@@ -188,7 +210,7 @@ class Controller:
                 "retry_after": row["available"] if status == "retry" else None,
             }
 
-    def run(self, backfill_chat=None):
+    def run(self, backfill_chat=None, backfill_anchor=None):
         children = []
         result = "failed"
         targeted = backfill_chat is not None
@@ -202,6 +224,22 @@ class Controller:
                 diagnostics["backfill"]["status"] = "unavailable"
                 result = "partial"
                 return
+            # A prior bridge understands --chat but ignores the anchor
+            # environment variable. Fail closed before starting that binary.
+            if backfill_anchor is not None:
+                try:
+                    version = subprocess.run(
+                        [str(self.bridge_executable), "version"],
+                        capture_output=True, timeout=5, check=True,
+                    )
+                    build = json.loads(version.stdout)
+                    supported = type(build.get("history_protocol")) is int and build["history_protocol"] >= 2
+                except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+                    supported = False
+                if not supported:
+                    result = "partial"
+                    diagnostics["backfill"]["status"] = "unsupported"
+                    return
             with closing(database()) as db, db:
                 db.execute(
                     "DELETE FROM health WHERE key IN ('heartbeat','index_idle','connected')"
@@ -218,8 +256,11 @@ class Controller:
                     log.replace(log.with_suffix(".old"))
                 env = {**os.environ, "WDM_BOUNDED_CYCLE": "1"}
                 env.pop("WDM_BACKFILL_CHAT", None)
+                env.pop("WDM_BACKFILL_ANCHOR", None)
                 if targeted and name == "bridge":
                     env["WDM_BACKFILL_CHAT"] = backfill_chat
+                    if backfill_anchor is not None:
+                        env["WDM_BACKFILL_ANCHOR"] = backfill_anchor
                 with log.open("ab") as stream:
                     children.append(
                         subprocess.Popen(
@@ -335,7 +376,22 @@ class Controller:
                     "coverage": "observed_delivery_only", "diagnostics": diagnostics,
                 }
                 self.backfill_chat = None
+                self.backfill_anchor = None
                 replace_json(self.last_cycle, self.state)
+                # Cycle timestamps are distinct from the latest message persistence
+                # watermark. A quiet sync may complete without any new message.
+                try:
+                    stamp = datetime.fromtimestamp(self.state["finished"], timezone.utc).isoformat()
+                    with closing(database()) as db, db:
+                        db.executemany("INSERT OR REPLACE INTO health VALUES(?,?)", (
+                            ("last_cycle_finished_utc", stamp),
+                            ("last_cycle_status", result),
+                        ))
+                        if result == "completed":
+                            db.execute("INSERT OR REPLACE INTO health VALUES('last_completed_cycle_utc',?)", (stamp,))
+                except (OSError, sqlite3.Error):
+                    # Diagnostic metadata must not hide the cycle state.
+                    pass
 
     def panel(self, action, data):
         with self.lock:

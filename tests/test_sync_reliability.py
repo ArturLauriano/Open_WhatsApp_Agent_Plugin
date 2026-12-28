@@ -103,6 +103,29 @@ class SyncReliabilityTests(unittest.TestCase):
         self.assertEqual(result["sync"]["status"], "partial")
         self.assertEqual(result["sync"]["diagnostics"]["backfill"]["status"], "no_anchor")
 
+    def test_anchor_and_coverage_cli(self):
+        with (
+            patch("sys.argv", ["dot_monitor.py", "sync", "--chat", CHAT, "--anchor-id", "synthetic-anchor"]),
+            patch("dot_monitor.call", return_value={"sync": {"status":"running"}}) as call,
+            redirect_stdout(io.StringIO()),
+        ):
+            dot_monitor.main()
+            self.assertEqual(call.call_args.args, ("sync", {"chat": CHAT, "anchor_id":"synthetic-anchor"}))
+        with (
+            patch("sys.argv", ["dot_monitor.py", "coverage", "--chat", CHAT]),
+            patch("dot_monitor.call", return_value={"result": {"status": "unverified"}}) as call,
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            dot_monitor.main()
+            self.assertEqual(call.call_args.args, ("coverage", {"chat": CHAT}))
+            self.assertEqual(json.loads(out.getvalue())["result"]["status"], "unverified")
+        value = health("unconfirmed_response")
+        value["backfill"]["observed_records"] = 11
+        diagnostics = sync_diagnostics(value, True)
+        self.assertTrue(is_partial(diagnostics))
+        self.assertEqual(diagnostics["backfill"]["observed_records"], 11)
+        self.assertEqual(diagnostics["backfill"]["received_records"], 0)
+
     def test_cli_and_http_gateway_reject_unapproved_history(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -165,6 +188,10 @@ class SyncReliabilityTests(unittest.TestCase):
                         controller.start({"chat": "999@g.us"})
                     with self.assertRaises(ValueError):
                         controller.start({"chat": CHAT, "count": 10000})
+                    with self.assertRaises(ValueError):
+                        controller.start({"anchor_id":"synthetic"})
+                    with self.assertRaises(ValueError):
+                        controller.start({"chat":CHAT,"anchor_id":"invalid ID"})
                     with patch("monitor.control.threading.Thread.start"):
                         # Restore the controller fields without starting a real
                         # bridge on the owner's installed gateway.
@@ -172,8 +199,31 @@ class SyncReliabilityTests(unittest.TestCase):
                         self.assertEqual(controller.start({"chat": CHAT})["status"], "running")
                         self.assertEqual(controller.start()["status"], "running")
                         with self.assertRaises(ValueError):
+                            controller.start({"chat": CHAT, "anchor_id":"different"})
+
+                        with self.assertRaises(ValueError):
                             controller.start({"chat": OTHER})
                         controller.task = None
+                finally:
+                    controller.close()
+
+    def test_explicit_anchor_rejects_older_bridge_before_connection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "panel.token").write_text("x" * 48)
+            allow = root / "policy.json"
+            allow.write_text(json.dumps({CHAT:"Synthetic"}))
+            with patch.dict(os.environ, {"ALLOWLIST":str(allow),"INDEX_DB":str(root / "index.db")}):
+                controller = Controller(root)
+                try:
+                    with (
+                        patch("monitor.control.subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"{}", b"")),
+                        patch("monitor.control.subprocess.Popen") as start,
+                    ):
+                        controller.run(CHAT, "anchor")
+                    start.assert_not_called()
+                    self.assertEqual(controller.state["status"], "partial")
+                    self.assertEqual(controller.state["diagnostics"]["backfill"]["status"], "unsupported")
                 finally:
                     controller.close()
 
@@ -267,6 +317,16 @@ class SyncReliabilityTests(unittest.TestCase):
                             self.assertNotIn("WDM_BACKFILL_CHAT", child_env)
                     result = json.loads((root / "last-cycle.json").read_text())
                     self.assertNotIn(CHAT, json.dumps(result))
+                    from monitor.query import query
+                    health_evidence = query("health", {})["result"]
+                    self.assertEqual(health_evidence["last_cycle_status"], result["status"])
+                    self.assertIsNotNone(health_evidence["last_cycle_finished_utc"])
+                    self.assertIsNone(health_evidence["last_message_persisted_utc"])
+                    if result["status"] == "completed":
+                        self.assertEqual(health_evidence["last_completed_cycle_utc"], health_evidence["last_cycle_finished_utc"])
+                    else:
+                        self.assertIsNone(health_evidence["last_completed_cycle_utc"])
+
                     return result
                 finally:
                     controller.close()
