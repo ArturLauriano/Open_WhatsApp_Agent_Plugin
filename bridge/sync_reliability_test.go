@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -277,5 +278,28 @@ func TestAcceptedSendArchiveOnlyAuthorizedAndIdempotent(t *testing.T) {
 	}
 	if err := db.QueryRow("SELECT count(*) FROM messages").Scan(&count); err != nil || count != 1 {
 		t.Fatal("duplicate or unauthorized archive", count, err)
+	}
+}
+
+func TestExplicitHistoryOwnerInput(t *testing.T) {
+	now := time.Date(2030, 1, 10, 12, 0, 0, 0, time.UTC)
+	valid := `{"chat":"123@g.us","id":"synthetic_anchor","timestamp":"2030-01-10T11:30:00Z","from_me":false,"count":50}`
+	allowed := map[string]string{"123@g.us": "Synthetic"}
+	parsed, err := parseExplicitHistory(strings.NewReader(valid), allowed, now)
+	if err != nil || parsed.anchor().ID != "synthetic_anchor" || parsed.anchor().IsFromMe || parsed.Count != 50 {
+		t.Fatalf("valid owner anchor rejected: %v", err)
+	}
+	for _, bad := range []string{
+		strings.Replace(valid, "123@g.us", "456@g.us", 1),
+		strings.Replace(valid, `"count":50`, `"count":51`, 1),
+		strings.Replace(valid, `"count":50`, `"count":0`, 1),
+		strings.Replace(valid, `"from_me":false,`, "", 1),
+		strings.Replace(valid, "2030-01-10", "2030-01-01", 1),
+		strings.Replace(valid, "2030-01-10", "2030-01-11", 1),
+		valid + "{}",
+	} {
+		if _, err := parseExplicitHistory(strings.NewReader(bad), allowed, now); err == nil {
+			t.Fatal("invalid owner anchor accepted")
+		}
 	}
 }

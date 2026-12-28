@@ -125,3 +125,16 @@ Standalone cloud directory and panel-export commands acquire the same WhatsApp
 connection lock as the gateway and outbound actions. Run them directly, not
 inside the with-gateway wrapper. The gateway calls the bridge directly while
 holding its own lock, so its nested directory lookup does not lock twice.
+
+When a real recent message reference is available out of band (for example,
+a server-accepted outbound receipt), but the local archive lacks a usable
+anchor, the owner can run `recover-history` via the operator, not the read
+gateway or MCP. Pass a JSON object over standard input with `chat` (exact
+allowlisted ID), `id` (real message ID), `timestamp` (UTC ISO 8601),
+`from_me` (boolean) and `count` (1–50). Do not invent anchors or request a
+whole history. Linux: `bash cloud/run.sh recover-history` with redirected
+stdin. Windows: `service.ps1 -Service recover-history` with redirected stdin,
+the same native operator pathway as an approved send. Run the usual sync
+afterwards to update the read projection; the operation never sends a chat
+message. A missing correlation ID stays unconfirmed even when records appear
+in the index. The existing seven-day and current allowlist filters apply.

@@ -368,7 +368,13 @@ func outbound(ctx context.Context, client *whatsmeow.Client, db *sql.DB, archive
 	case <-timer.C:
 	}
 	if err := outputOutboundStatus(dir, rec.ApprovalID); err != nil {
-		return errors.New("WhatsApp accepted the message but delivery status could not be read; do not resend")
+		log.Print("WhatsApp accepted the message but delivery status could not be read; do not resend")
+		// ACK is already durable; report acceptance independently of the
+		// optional delivery snapshot rather than returning a retryable failure.
+		return json.NewEncoder(os.Stdout).Encode(struct {
+			outboundReceipt
+			Delivery deliveryStatus `json:"delivery"`
+		}{rec, deliveryStatus{MessageID: rec.MessageID, DeliveryState: "unknown"}})
 	}
 	return nil
 }

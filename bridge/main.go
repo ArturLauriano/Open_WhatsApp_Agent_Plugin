@@ -57,8 +57,10 @@ func loadPairPhone() (string, error) {
 
 // Publish only protocol/revision metadata. Never expose build paths, module
 // settings, environment, or the installed session state.
+var buildRevision string // optional verified source revision supplied by an archive build
+
 func buildProvenance() map[string]any {
-	result := map[string]any{"history_protocol": 2}
+	result := map[string]any{"history_protocol": 3}
 	if info, ok := debug.ReadBuildInfo(); ok {
 		for _, setting := range info.Settings {
 			if setting.Key == "vcs.revision" && regexp.MustCompile("^[0-9a-f]{40,64}$").MatchString(setting.Value) {
@@ -68,6 +70,9 @@ func buildProvenance() map[string]any {
 				result["modified"] = setting.Value == "true"
 			}
 		}
+	}
+	if _, ok := result["revision"]; !ok && regexp.MustCompile("^[0-9a-f]{40,64}$").MatchString(buildRevision) {
+		result["revision"] = buildRevision
 	}
 	return result
 }
@@ -177,6 +182,14 @@ func run() error {
 	if attachmentMode && (len(os.Args) != 4 || !jidPattern.MatchString(os.Args[2]) || !attachmentIDPattern.MatchString(os.Args[3])) {
 		return errors.New("expected exact chat and message ID")
 	}
+	var recovery explicitHistoryRequest
+	recoveryMode := mode == "recover-history"
+	if recoveryMode {
+		recovery, err = parseExplicitHistory(os.Stdin, chatsAtStartup, time.Now())
+		if err != nil {
+			return err
+		}
+	}
 	outboundMode := mode == "send-approved" || mode == "verify-recipient" || mode == "verify-group"
 	var outboundRequest approvedMessage
 	if outboundMode {
@@ -186,7 +199,7 @@ func run() error {
 		}
 	}
 	switch mode {
-	case "serve", "pair", "directory", "send-approved", "verify-recipient", "verify-group", "download-attachment":
+	case "serve", "pair", "directory", "send-approved", "verify-recipient", "verify-group", "download-attachment", "recover-history":
 	case "pair-code":
 		if len(chatsAtStartup) == 0 {
 			return errors.New("authorize chats first, or use pair-code-setup to link without collecting")
@@ -211,7 +224,14 @@ func run() error {
 	if backfillChat != "" && (mode != "serve" || chatsAtStartup[backfillChat] == "") {
 		return errors.New("history request unavailable")
 	}
+	if recoveryMode {
+		backfillChat = recovery.Chat
+	}
 	syncState := newSyncDiagnostics(backfillChat)
+	if recoveryMode {
+		syncState.explicit = recovery.anchor()
+		syncState.requestLimit = recovery.Count
+	}
 	messagesDB := setting("MESSAGES_DB", "/source/messages.db")
 	releaseConnection, err := lockConnection(ctx, messagesDB)
 	if err != nil {
@@ -485,6 +505,13 @@ func run() error {
 	}
 	if err = client.ConnectContext(ctx); err != nil {
 		return errors.New("connect failed")
+	}
+	if recoveryMode {
+		requestCtx, stop := context.WithTimeout(ctx, 150*time.Second)
+		defer stop()
+		syncState.requestHistory(requestCtx, client, db, "", offline.Load)
+		backfill, failures := syncState.snapshot()
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"backfill": backfill, "coverage": "observed_delivery_only", "processing_errors": failures})
 	}
 	if outboundMode {
 		return outbound(ctx, client, db, &archiveMu, outboundRequest, mode == "send-approved", chatsAtStartup, tracker)
