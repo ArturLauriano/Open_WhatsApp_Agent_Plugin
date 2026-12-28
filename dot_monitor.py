@@ -71,9 +71,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("health")
+    coverage = sub.add_parser("coverage", help="observed index coverage of one exact authorized chat")
+    coverage.add_argument("--chat", required=True)
     sync = sub.add_parser("sync", help="start local synchronization")
     sync.add_argument("--wait", action="store_true")
     sync.add_argument("--chat", help="request up to 50 earlier records for one authorized conversation")
+    sync.add_argument("--anchor-id", help="optional locally stored recent message ID in the selected chat")
     sub.add_parser("sync-status")
     for action in ("transcribe", "audio-status"):
         audio = sub.add_parser(action)

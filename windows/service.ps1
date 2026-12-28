@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([ValidateSet('bridge','worker','query','ondemand','panel','pair','recovery','directory','retry','mcp','send-approved','send-status','verify-recipient','verify-group')][string]$Service,
+param([ValidateSet('bridge','worker','query','ondemand','panel','pair','recovery','directory','retry','mcp','send-approved','send-status','verify-recipient','verify-group','recover-history')][string]$Service,
       [string]$Root = (Join-Path $env:LOCALAPPDATA 'WhatsAppDotMonitorOwner'))
 $ErrorActionPreference = 'Stop'
 $env:ALLOWLIST = Join-Path $Root 'policy/allowlist.json'
@@ -38,7 +38,7 @@ if ($Service -in 'pair','directory') {
 }
 # Owner-only operator commands; pass the approved JSON to the bridge over stdin.
 # Keep payloads and interactive verification output out of service log files.
-if ($Service -in 'send-approved','send-status','verify-recipient','verify-group') {
+if ($Service -in 'send-approved','send-status','verify-recipient','verify-group','recover-history') {
     if ($Service -ne 'verify-recipient' -and -not [Console]::IsInputRedirected) {
         throw 'Provide the operator request over redirected standard input.'
     }

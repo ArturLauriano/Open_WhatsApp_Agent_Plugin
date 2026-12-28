@@ -14,7 +14,9 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -53,6 +55,28 @@ func loadPairPhone() (string, error) {
 	return phone, nil
 }
 
+// Publish only protocol/revision metadata. Never expose build paths, module
+// settings, environment, or the installed session state.
+var buildRevision string // optional verified source revision supplied by an archive build
+
+func buildProvenance() map[string]any {
+	result := map[string]any{"history_protocol": 3}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			if setting.Key == "vcs.revision" && regexp.MustCompile("^[0-9a-f]{40,64}$").MatchString(setting.Value) {
+				result["revision"] = setting.Value
+			}
+			if setting.Key == "vcs.modified" && (setting.Value == "true" || setting.Value == "false") {
+				result["modified"] = setting.Value == "true"
+			}
+		}
+	}
+	if _, ok := result["revision"]; !ok && regexp.MustCompile("^[0-9a-f]{40,64}$").MatchString(buildRevision) {
+		result["revision"] = buildRevision
+	}
+	return result
+}
+
 func workerAPI(client *whatsmeow.Client, db *sql.DB, token string, offline *atomic.Bool, syncState *syncDiagnostics) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -69,7 +93,7 @@ func workerAPI(client *whatsmeow.Client, db *sql.DB, token string, offline *atom
 		backfill, failures := syncState.snapshot()
 		json.NewEncoder(w).Encode(map[string]any{
 			"connected": client.IsConnected() && client.IsLoggedIn(), "offline_ready": offline.Load(),
-			"unresolved_decryptions": count, "processing_errors": failures, "backfill": backfill,
+			"unresolved_decryptions": count, "processing_errors": failures, "backfill": backfill, "build": buildProvenance(),
 		})
 	})
 	mux.HandleFunc("POST /audio", func(w http.ResponseWriter, r *http.Request) {
@@ -137,6 +161,10 @@ func run() error {
 	if len(os.Args) > 1 {
 		mode = os.Args[1]
 	}
+	// Version is safe to inspect before accessing any private state.
+	if mode == "version" {
+		return json.NewEncoder(os.Stdout).Encode(buildProvenance())
+	}
 	// This owner-only status command reads the private journal; it never opens
 	// a WhatsApp connection, reads the message database or needs the allowlist.
 	if mode == "send-status" {
@@ -154,6 +182,14 @@ func run() error {
 	if attachmentMode && (len(os.Args) != 4 || !jidPattern.MatchString(os.Args[2]) || !attachmentIDPattern.MatchString(os.Args[3])) {
 		return errors.New("expected exact chat and message ID")
 	}
+	var recovery explicitHistoryRequest
+	recoveryMode := mode == "recover-history"
+	if recoveryMode {
+		recovery, err = parseExplicitHistory(os.Stdin, chatsAtStartup, time.Now())
+		if err != nil {
+			return err
+		}
+	}
 	outboundMode := mode == "send-approved" || mode == "verify-recipient" || mode == "verify-group"
 	var outboundRequest approvedMessage
 	if outboundMode {
@@ -163,7 +199,7 @@ func run() error {
 		}
 	}
 	switch mode {
-	case "serve", "pair", "directory", "send-approved", "verify-recipient", "verify-group", "download-attachment":
+	case "serve", "pair", "directory", "send-approved", "verify-recipient", "verify-group", "download-attachment", "recover-history":
 	case "pair-code":
 		if len(chatsAtStartup) == 0 {
 			return errors.New("authorize chats first, or use pair-code-setup to link without collecting")
@@ -181,10 +217,21 @@ func run() error {
 	// and discarding them. Initial setup with an empty policy still collects none.
 	collect := collectConfiguredMessages(mode, len(chatsAtStartup) != 0)
 	backfillChat := os.Getenv("WDM_BACKFILL_CHAT")
+	backfillAnchor := os.Getenv("WDM_BACKFILL_ANCHOR")
+	if backfillAnchor != "" && (backfillChat == "" || !attachmentIDPattern.MatchString(backfillAnchor)) {
+		return errors.New("history anchor unavailable")
+	}
 	if backfillChat != "" && (mode != "serve" || chatsAtStartup[backfillChat] == "") {
 		return errors.New("history request unavailable")
 	}
+	if recoveryMode {
+		backfillChat = recovery.Chat
+	}
 	syncState := newSyncDiagnostics(backfillChat)
+	if recoveryMode {
+		syncState.explicit = recovery.anchor()
+		syncState.requestLimit = recovery.Count
+	}
 	messagesDB := setting("MESSAGES_DB", "/source/messages.db")
 	releaseConnection, err := lockConnection(ctx, messagesDB)
 	if err != nil {
@@ -263,6 +310,16 @@ func run() error {
 		}
 		return j
 	}
+	var archiveMu sync.Mutex
+	stableChat := func(j string, msg *events.Message, chats map[string]string) (string, error) {
+		id := msg.Info.ID
+		if p := msg.Message.GetProtocolMessage(); p != nil {
+			if p.GetType() == waE2E.ProtocolMessage_REVOKE || p.GetType() == waE2E.ProtocolMessage_MESSAGE_EDIT {
+				id = p.GetKey().GetID()
+			}
+		}
+		return preferExistingAlias(ctx, db, j, id, chats, device.GetAltJID)
+	}
 	var offline atomic.Bool
 	client.AddEventHandlerWithSuccessStatus(func(event any) bool {
 		switch v := event.(type) {
@@ -280,6 +337,8 @@ func run() error {
 			if !collect {
 				return true
 			}
+			archiveMu.Lock()
+			defer archiveMu.Unlock()
 			chats, e := policy()
 			if e != nil {
 				syncState.processingFailed()
@@ -293,7 +352,12 @@ func run() error {
 				if m.UnavailableType == events.UnavailableTypeUnknown &&
 					m.DecryptFailMode != events.DecryptFailHide {
 					if j := acceptInfo(m.Info, chats); j != "" {
-						if err := recordDecryptGap(db, j, m.Info, time.Now()); err != nil {
+						known, lookupErr := preferExistingAlias(ctx, db, j, m.Info.ID, chats, device.GetAltJID)
+						if lookupErr != nil {
+							syncState.processingFailed()
+							known = j
+						}
+						if err := recordDecryptGap(db, known, m.Info, time.Now()); err != nil {
 							syncState.processingFailed()
 							// Diagnostic persistence must never suppress the
 							// library's decryption retry request.
@@ -303,9 +367,13 @@ func run() error {
 				}
 			case *events.Message:
 				if j := acceptInfo(m.Info, chats); j != "" {
-					e = save(db, m, j, chats[j])
+					original := j
+					j, e = stableChat(j, m, chats)
 					if e == nil {
-						e = resolveDecryptGap(db, j, m.Info.ID)
+						e = save(db, m, j, chats[j])
+					}
+					if e == nil {
+						e = resolveDecryptGap(db, original, m.Info.ID)
 					}
 				}
 			case *events.HistorySync:
@@ -320,7 +388,8 @@ func run() error {
 						continue
 					}
 					j := accept(jid, chats)
-					if j == "" || !syncState.permitsHistoryConversation(m, j) {
+					scope := historyScope(ctx, j, backfillChat, chats, device.GetAltJID)
+					if j == "" || !syncState.permitsHistoryConversation(m, scope) {
 						continue
 					}
 					var persisted []types.MessageInfo
@@ -335,15 +404,20 @@ func run() error {
 							syncState.processingFailed()
 							continue
 						}
-						if e = save(db, msg, j, chats[j]); e != nil {
+						storeChat, storeErr := stableChat(j, msg, chats)
+						if storeErr != nil {
+							e = storeErr
+							break
+						}
+						if e = save(db, msg, storeChat, chats[storeChat]); e != nil {
 							break
 						}
 						if e = resolveDecryptGap(db, j, msg.Info.ID); e != nil {
 							break
 						}
-						if syncState.observesChat(m, j) {
+						if syncState.observesChat(m, scope) {
 							var found bool
-							found, e = syncState.storedRecord(db, j, msg.Info)
+							found, e = syncState.storedRecord(db, storeChat, msg.Info)
 							if e != nil {
 								break
 							}
@@ -353,7 +427,7 @@ func run() error {
 						}
 					}
 					if e == nil {
-						syncState.observeHistory(m, j, persisted)
+						syncState.observeHistory(m, scope, persisted)
 					}
 					if e != nil {
 						break
@@ -432,8 +506,15 @@ func run() error {
 	if err = client.ConnectContext(ctx); err != nil {
 		return errors.New("connect failed")
 	}
+	if recoveryMode {
+		requestCtx, stop := context.WithTimeout(ctx, 150*time.Second)
+		defer stop()
+		syncState.requestHistory(requestCtx, client, db, "", offline.Load)
+		backfill, failures := syncState.snapshot()
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"backfill": backfill, "coverage": "observed_delivery_only", "processing_errors": failures})
+	}
 	if outboundMode {
-		return outbound(ctx, client, outboundRequest, mode == "send-approved", chatsAtStartup, tracker)
+		return outbound(ctx, client, db, &archiveMu, outboundRequest, mode == "send-approved", chatsAtStartup, tracker)
 	}
 	if mode == "directory" {
 		if !client.WaitForConnection(30 * time.Second) {
@@ -480,7 +561,7 @@ func run() error {
 	historyDone := make(chan struct{})
 	go func() {
 		defer close(historyDone)
-		syncState.requestHistory(ctx, client, db, offline.Load)
+		syncState.requestHistory(ctx, client, db, backfillAnchor, offline.Load)
 	}()
 	defer func() {
 		cancel()

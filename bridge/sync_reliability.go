@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"sync"
 	"time"
 
@@ -83,8 +85,8 @@ func unresolvedDecryptions(db *sql.DB, allowed map[string]string, now time.Time)
 	return count, err
 }
 
-func recentAnchor(db *sql.DB, chat string, now time.Time) (*types.MessageInfo, error) {
-	if !jidPattern.MatchString(chat) {
+func recentAnchor(db *sql.DB, chat, requestedID string, now time.Time) (*types.MessageInfo, error) {
+	if !jidPattern.MatchString(chat) || (requestedID != "" && !attachmentIDPattern.MatchString(requestedID)) {
 		return nil, errors.New("invalid history chat")
 	}
 	jid, err := types.ParseJID(chat)
@@ -93,13 +95,15 @@ func recentAnchor(db *sql.DB, chat string, now time.Time) (*types.MessageInfo, e
 	}
 	info := &types.MessageInfo{MessageSource: types.MessageSource{Chat: jid}}
 	var stamp time.Time
-	// Anchor the *oldest* existing recent record: the intended operation is
-	// to retrieve history immediately preceding it, not to send a broad request.
+	// Use the newest real record by default to cover gaps between the
+	// records already observed. An optional exact locally stored older ID
+	// allows a subsequent bounded request, without trusting a supplied stamp.
 	err = db.QueryRow(`SELECT id,timestamp,is_from_me FROM messages
 		WHERE chat_jid=? AND id<>'' AND julianday(timestamp)>=julianday(?)
-		AND julianday(timestamp)<=julianday(?) ORDER BY julianday(timestamp),id LIMIT 1`,
-		chat, now.Add(-recentHistoryWindow).UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339)).
-		Scan(&info.ID, &stamp, &info.IsFromMe)
+		AND julianday(timestamp)<=julianday(?) AND (?='' OR id=?)
+		ORDER BY julianday(timestamp) DESC,id DESC LIMIT 1`,
+		chat, now.Add(-recentHistoryWindow).UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339),
+		requestedID, requestedID).Scan(&info.ID, &stamp, &info.IsFromMe)
 	if err != nil {
 		return nil, err
 	}
@@ -109,21 +113,53 @@ func recentAnchor(db *sql.DB, chat string, now time.Time) (*types.MessageInfo, e
 
 // The backfill state belongs to a single bridge run. Only aggregate diagnostics
 // are returned by /health; neither chat nor request/anchor identifiers escape.
+// Explicit anchor mode is owner-only. The caller supplies a real known message,
+// never a fabricated ID, and the bridge checks scope/window and bounds before
+// sending a peer request to the primary device.
+type explicitHistoryRequest struct {
+	Chat      string    `json:"chat"`
+	ID        string    `json:"id"`
+	Timestamp time.Time `json:"timestamp"`
+	FromMe    *bool     `json:"from_me"`
+	Count     int       `json:"count"`
+}
+
+func parseExplicitHistory(r io.Reader, allowed map[string]string, now time.Time) (explicitHistoryRequest, error) {
+	var req explicitHistoryRequest
+	raw, err := io.ReadAll(io.LimitReader(r, 4097))
+	if err != nil || len(raw) > 4096 {
+		return explicitHistoryRequest{}, errors.New("invalid history anchor input")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || !jidPattern.MatchString(req.Chat) || allowed[req.Chat] == "" || !attachmentIDPattern.MatchString(req.ID) || req.Timestamp.IsZero() || req.Timestamp.Before(now.Add(-recentHistoryWindow)) || req.Timestamp.After(now) || req.FromMe == nil || req.Count < 1 || req.Count > backfillLimit {
+		return explicitHistoryRequest{}, errors.New("expected authorized chat, genuine recent anchor ID and timestamp, direction, and count 1-50")
+	}
+	return req, nil
+}
+func (r explicitHistoryRequest) anchor() *types.MessageInfo {
+	jid, _ := types.ParseJID(r.Chat) // already validated at owner entry point
+	return &types.MessageInfo{MessageSource: types.MessageSource{Chat: jid, IsFromMe: *r.FromMe}, ID: r.ID, Timestamp: r.Timestamp}
+}
+
 type syncDiagnostics struct {
 	mu               sync.Mutex
 	target           string
+	explicit         *types.MessageInfo
+	requestLimit     int
 	requestID        types.MessageID
 	anchorTime       time.Time
 	anchorID         types.MessageID
 	backfillStatus   string
 	received         map[types.MessageID]struct{}
+	observed         map[types.MessageID]struct{}
 	unconfirmed      bool
 	confirmedChunk   bool
 	processingErrors int
 }
 
 func newSyncDiagnostics(target string) *syncDiagnostics {
-	s := &syncDiagnostics{target: target, received: make(map[types.MessageID]struct{})}
+	s := &syncDiagnostics{target: target, requestLimit: backfillLimit, received: make(map[types.MessageID]struct{}), observed: make(map[types.MessageID]struct{})}
 	if target == "" {
 		s.backfillStatus = "not_requested"
 	} else {
@@ -135,12 +171,13 @@ func newSyncDiagnostics(target string) *syncDiagnostics {
 type backfillDiagnostics struct {
 	Status          string `json:"status"`
 	ReceivedRecords int    `json:"received_records"`
+	ObservedRecords int    `json:"observed_records"`
 }
 
 func (s *syncDiagnostics) snapshot() (backfillDiagnostics, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return backfillDiagnostics{Status: s.backfillStatus, ReceivedRecords: len(s.received)}, s.processingErrors
+	return backfillDiagnostics{Status: s.backfillStatus, ReceivedRecords: len(s.received), ObservedRecords: len(s.observed)}, s.processingErrors
 }
 
 func (s *syncDiagnostics) processingFailed() {
@@ -221,11 +258,36 @@ func (s *syncDiagnostics) observeHistory(evt *events.HistorySync, chat string, r
 		return
 	}
 	session := evt.Notification.GetPeerDataRequestSessionID()
-	if session == "" {
-		s.unconfirmed = true
+	if session != "" && session != string(s.requestID) {
 		return
 	}
-	if session != string(s.requestID) {
+	for _, msg := range records {
+		if msg.ID != "" && msg.ID != s.anchorID && !msg.Timestamp.After(s.anchorTime) {
+			if session != "" && len(s.received) < s.requestLimit {
+				s.received[msg.ID] = struct{}{}
+			}
+			if len(s.observed) < s.requestLimit {
+				s.observed[msg.ID] = struct{}{}
+			}
+		}
+	}
+	// Ensure every confirmed record is also reflected in the observed count,
+	// while keeping both counts bounded if uncorrelated data arrived earlier.
+	for id := range s.received {
+		if _, ok := s.observed[id]; !ok {
+			if len(s.observed) >= s.requestLimit {
+				for candidate := range s.observed {
+					if _, confirmed := s.received[candidate]; !confirmed {
+						delete(s.observed, candidate)
+						break
+					}
+				}
+			}
+			s.observed[id] = struct{}{}
+		}
+	}
+	if session == "" {
+		s.unconfirmed = true
 		return
 	}
 	s.confirmedChunk = true
@@ -234,11 +296,6 @@ func (s *syncDiagnostics) observeHistory(evt *events.HistorySync, chat string, r
 			s.backfillStatus = "empty_response"
 		}
 		return
-	}
-	for _, msg := range records {
-		if msg.ID != "" && msg.ID != s.anchorID && !msg.Timestamp.After(s.anchorTime) && len(s.received) < backfillLimit {
-			s.received[msg.ID] = struct{}{}
-		}
 	}
 	// A response may arrive in multiple chunks. An explicit progress
 	// indicator below 100 must not complete the run, even if the index
@@ -260,7 +317,7 @@ func (s *syncDiagnostics) observeHistory(evt *events.HistorySync, chat string, r
 	}
 }
 
-func (s *syncDiagnostics) requestHistory(ctx context.Context, client *whatsmeow.Client, db *sql.DB, offlineReady func() bool) {
+func (s *syncDiagnostics) requestHistory(ctx context.Context, client *whatsmeow.Client, db *sql.DB, requestedAnchor string, offlineReady func() bool) {
 	if s.target == "" {
 		return
 	}
@@ -281,7 +338,26 @@ func (s *syncDiagnostics) requestHistory(ctx context.Context, client *whatsmeow.
 		s.finish("unavailable")
 		return
 	}
-	anchor, err := recentAnchor(db, s.target, time.Now())
+	anchor := s.explicit
+	if anchor == nil {
+		anchor, err = recentAnchor(db, s.target, requestedAnchor, time.Now())
+	} else if anchor.Timestamp.Before(time.Now().Add(-recentHistoryWindow)) || anchor.Timestamp.After(time.Now()) {
+		s.finish("no_anchor")
+		return
+	}
+	// The other JID may contain the only observed anchor. Only a mapping
+	// provided by the linked device and a current exact allowlist entry
+	// permit considering it; no display-name inference.
+	if errors.Is(err, sql.ErrNoRows) {
+		target, parseErr := types.ParseJID(s.target)
+		if parseErr == nil {
+			alt, mapErr := client.Store.GetAltJID(ctx, target)
+			if mapErr == nil && !alt.IsEmpty() && allowed[alt.ToNonAD().String()] != "" &&
+				historyScope(ctx, target.String(), alt.ToNonAD().String(), allowed, client.Store.GetAltJID) == alt.ToNonAD().String() {
+				anchor, err = recentAnchor(db, alt.ToNonAD().String(), requestedAnchor, time.Now())
+			}
+		}
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		s.finish("no_anchor")
 		return
@@ -299,11 +375,11 @@ func (s *syncDiagnostics) requestHistory(ctx context.Context, client *whatsmeow.
 		return
 	}
 	// Authorization can change while waiting for the anchor/connection.
-	if allowed, err = policy(); err != nil || allowed[s.target] == "" {
+	if allowed, err = policy(); err != nil || allowed[s.target] == "" || allowed[anchor.Chat.String()] == "" {
 		s.finish("unavailable")
 		return
 	}
-	request := client.BuildHistorySyncRequest(anchor, backfillLimit)
+	request := client.BuildHistorySyncRequest(anchor, s.requestLimit)
 	id := client.GenerateMessageID()
 	s.begin(id, anchor)
 	// Same peer-operation pathway as SendPeerMessage, with a predetermined
@@ -325,4 +401,54 @@ func (s *syncDiagnostics) requestHistory(ctx context.Context, client *whatsmeow.
 	case <-timer.C:
 		s.finish("no_response")
 	}
+}
+
+// historyScope maps a verified server-linked alias to an exact authorized target
+// for diagnostics/scope filtering only. Persisted records keep their authorized
+// observed JID. Names are never identity evidence.
+func historyScope(ctx context.Context, observed, target string, allowed map[string]string, lookup func(context.Context, types.JID) (types.JID, error)) string {
+	if target == "" || observed == target || allowed[observed] == "" || allowed[target] == "" {
+		return observed
+	}
+	from, err := types.ParseJID(observed)
+	if err != nil || (from.Server != types.HiddenUserServer && from.Server != types.DefaultUserServer) {
+		return observed
+	}
+	mapped, err := lookup(ctx, from.ToNonAD())
+	if err == nil && !mapped.IsEmpty() && mapped.Server != from.Server &&
+		(mapped.Server == types.HiddenUserServer || mapped.Server == types.DefaultUserServer) &&
+		mapped.ToNonAD().String() == target {
+		return target
+	}
+	return observed
+}
+
+// preferExistingAlias avoids adding a second copy of the same message to an
+// already-authorized, server-verified PN/LID pair. It does not migrate rows or
+// deduplicate unrelated chats, even when names or message IDs match.
+func preferExistingAlias(ctx context.Context, db *sql.DB, chat, id string, allowed map[string]string, lookup func(context.Context, types.JID) (types.JID, error)) (string, error) {
+	jid, err := types.ParseJID(chat)
+	if err != nil || id == "" || allowed[chat] == "" ||
+		(jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer) {
+		return chat, nil
+	}
+	alt, err := lookup(ctx, jid)
+	if err != nil || alt.IsEmpty() || alt.Server == jid.Server ||
+		(alt.Server != types.DefaultUserServer && alt.Server != types.HiddenUserServer) {
+		return chat, nil
+	}
+	other := alt.ToNonAD().String()
+	if allowed[other] == "" {
+		return chat, nil
+	}
+	var result string
+	err = db.QueryRow(`SELECT candidate FROM (
+      SELECT ? AS candidate,0 AS priority WHERE EXISTS(SELECT 1 FROM messages WHERE chat_jid=? AND id=?) OR EXISTS(SELECT 1 FROM dot_revisions WHERE chat_jid=? AND id=?)
+      UNION ALL
+      SELECT ? AS candidate,1 AS priority WHERE EXISTS(SELECT 1 FROM messages WHERE chat_jid=? AND id=?) OR EXISTS(SELECT 1 FROM dot_revisions WHERE chat_jid=? AND id=?)
+      ) ORDER BY priority LIMIT 1`, chat, chat, id, chat, id, other, other, id, other, id).Scan(&result)
+	if errors.Is(err, sql.ErrNoRows) {
+		return chat, nil
+	}
+	return result, err
 }

@@ -9,6 +9,7 @@ FIELDS = "chat,id,sender,timestamp,from_me,media,text,transcript,language,model"
 SCOPE = "chat IN (SELECT value FROM json_each(?))"
 OPTIONS = {
     "health": set(),
+    "coverage": {"chat"},
     "chats": {"kind", "name", "limit", "offset"},
     "messages": {
         "chat",
@@ -81,6 +82,10 @@ def execute(db, allowed, action, args):
             "index": h.get("index", "waiting") if fresh else "stale",
             "heartbeat_age_seconds": age,
             "last_sync_utc": h.get("last_sync"),
+            "last_message_persisted_utc": h.get("last_sync"),
+            "last_cycle_finished_utc": h.get("last_cycle_finished_utc"),
+            "last_completed_cycle_utc": h.get("last_completed_cycle_utc"),
+            "last_cycle_status": h.get("last_cycle_status"),
             "unindexed_records": db.execute(
                 f"SELECT count(*) FROM index_errors WHERE {SCOPE}", (scope,)
             ).fetchone()[0],
@@ -94,6 +99,16 @@ def execute(db, allowed, action, args):
                 )
             ),
         }
+    if action == "coverage":
+        chat = args.get("chat")
+        if chat not in allowed:
+            return {"status": "unavailable"}
+        # Exact authorized JID only: matching display names are not identities.
+        row = db.execute(
+            "SELECT count(*) AS messages, min(timestamp) AS oldest, max(timestamp) AS newest "
+            "FROM docs WHERE chat=?", (chat,),
+        ).fetchone()
+        return {"chat": chat, "status": "unverified", **dict(row)}
     if action == "chats":
         kind = args.get("kind", "all")
         if kind not in ("all", "group", "contact"):

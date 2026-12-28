@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -105,12 +107,20 @@ func TestRecentAnchorIsRealAndScoped(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	anchor, err := recentAnchor(db, chat, now)
-	if err != nil || anchor.ID != "recent" || anchor.Chat.String() != chat ||
-		!anchor.IsFromMe || !anchor.Timestamp.Equal(now.Add(-2*time.Hour)) {
+	anchor, err := recentAnchor(db, chat, "", now)
+	if err != nil || anchor.ID != "later" || anchor.Chat.String() != chat ||
+		!anchor.IsFromMe || !anchor.Timestamp.Equal(now.Add(-time.Hour)) {
 		t.Fatalf("wrong anchor or timestamp: %v", err)
 	}
-	if _, err := recentAnchor(db, "999@g.us", now); !errors.Is(err, sql.ErrNoRows) {
+	if selected, err := recentAnchor(db, chat, "recent", now); err != nil || selected.ID != "recent" || !selected.Timestamp.Equal(now.Add(-2*time.Hour)) {
+		t.Fatal("explicit stored anchor was not selected")
+	}
+	for _, id := range []string{"old", "future", "other", "missing"} {
+		if _, err := recentAnchor(db, chat, id, now); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatal("invalid/unavailable anchor accepted", id)
+		}
+	}
+	if _, err := recentAnchor(db, "999@g.us", "", now); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("unknown conversation must not fabricate an anchor: %v", err)
 	}
 }
@@ -153,7 +163,7 @@ func TestBackfillCorrelationDuplicatesAndLateChunks(t *testing.T) {
 	s2.begin("request", anchor)
 	s2.observeHistory(syntheticHistory(""), chat, records)
 	s2.finish("no_response")
-	if status, _ := s2.snapshot(); status.Status != "unconfirmed_response" {
+	if status, _ := s2.snapshot(); status.Status != "unconfirmed_response" || status.ReceivedRecords != 0 || status.ObservedRecords != 1 {
 		t.Fatal("uncorrelated response should not claim completion")
 	}
 	s3 := newSyncDiagnostics(chat)
@@ -196,5 +206,100 @@ func TestBackfillConversationScope(t *testing.T) {
 	}
 	if !s.permitsHistoryConversation(syntheticHistory("previous"), "456@g.us") {
 		t.Fatal("distinct earlier request's authorized delivery was discarded")
+	}
+}
+
+func TestVerifiedAliasScopeAndExistingMessageDedup(t *testing.T) {
+	pn, lid, unrelated := "12001@s.whatsapp.net", "23001@lid", "12002@s.whatsapp.net"
+	allowed := map[string]string{pn: "Same name", lid: "Same name", unrelated: "Same name"}
+	lookup := func(_ context.Context, j types.JID) (types.JID, error) {
+		switch j.String() {
+		case pn:
+			return types.ParseJID(lid)
+		case lid:
+			return types.ParseJID(pn)
+		}
+		return types.EmptyJID, nil
+	}
+	if got := historyScope(context.Background(), lid, pn, allowed, lookup); got != pn {
+		t.Fatal("verified alias response lost")
+	}
+	if got := historyScope(context.Background(), unrelated, pn, allowed, lookup); got != unrelated {
+		t.Fatal("matched display name merged")
+	}
+	if got := historyScope(context.Background(), lid, pn, map[string]string{lid: "same"}, lookup); got != lid {
+		t.Fatal("revoked target matched")
+	}
+	db, err := openMessages(filepath.Join(t.TempDir(), "synthetic.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	msg := makeSyntheticMessage("synthetic-record", time.Now())
+	if err := save(db, msg, pn, allowed[pn]); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := preferExistingAlias(context.Background(), db, lid, msg.Info.ID, allowed, lookup); err != nil || got != pn {
+		t.Fatal("verified echo not deduplicated", err)
+	}
+	if got, err := preferExistingAlias(context.Background(), db, unrelated, msg.Info.ID, allowed, lookup); err != nil || got != unrelated {
+		t.Fatal("unrelated same ID incorrectly deduplicated", err)
+	}
+	if got, err := preferExistingAlias(context.Background(), db, lid, msg.Info.ID, map[string]string{lid: "Same name"}, lookup); err != nil || got != lid {
+		t.Fatal("revoked alternate disclosed", err)
+	}
+}
+
+func TestAcceptedSendArchiveOnlyAuthorizedAndIdempotent(t *testing.T) {
+	pn, lid := "12001@s.whatsapp.net", "23001@lid"
+	route := []string{pn, lid}
+	db, err := openMessages(filepath.Join(t.TempDir(), "synthetic.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	msg := makeSyntheticMessage("synthetic", time.Now()).Message
+	own, _ := types.ParseJID("29001@lid")
+	receipt := outboundReceipt{Status: "attempt_reserved_delivery_unknown", MessageID: "test-message", Timestamp: time.Now()}
+	allowed := map[string]string{lid: "Authorized"}
+	persist := func(a map[string]string) {
+		if err := persistAcceptedOutbound(db, route, own, msg, receipt, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	persist(allowed)
+	receipt.Status = "accepted_by_whatsapp"
+	persist(map[string]string{"1234@g.us": "Other"})
+	persist(allowed)
+	persist(map[string]string{pn: "Authorized", lid: "Authorized"})
+	var count int
+	if err := db.QueryRow("SELECT count(*) FROM messages WHERE id=? AND chat_jid=? AND is_from_me=1", receipt.MessageID, lid).Scan(&count); err != nil || count != 1 {
+		t.Fatal("expected exact authorized accepted outbound once", count, err)
+	}
+	if err := db.QueryRow("SELECT count(*) FROM messages").Scan(&count); err != nil || count != 1 {
+		t.Fatal("duplicate or unauthorized archive", count, err)
+	}
+}
+
+func TestExplicitHistoryOwnerInput(t *testing.T) {
+	now := time.Date(2030, 1, 10, 12, 0, 0, 0, time.UTC)
+	valid := `{"chat":"123@g.us","id":"synthetic_anchor","timestamp":"2030-01-10T11:30:00Z","from_me":false,"count":50}`
+	allowed := map[string]string{"123@g.us": "Synthetic"}
+	parsed, err := parseExplicitHistory(strings.NewReader(valid), allowed, now)
+	if err != nil || parsed.anchor().ID != "synthetic_anchor" || parsed.anchor().IsFromMe || parsed.Count != 50 {
+		t.Fatalf("valid owner anchor rejected: %v", err)
+	}
+	for _, bad := range []string{
+		strings.Replace(valid, "123@g.us", "456@g.us", 1),
+		strings.Replace(valid, `"count":50`, `"count":51`, 1),
+		strings.Replace(valid, `"count":50`, `"count":0`, 1),
+		strings.Replace(valid, `"from_me":false,`, "", 1),
+		strings.Replace(valid, "2030-01-10", "2030-01-01", 1),
+		strings.Replace(valid, "2030-01-10", "2030-01-11", 1),
+		valid + "{}",
+	} {
+		if _, err := parseExplicitHistory(strings.NewReader(bad), allowed, now); err == nil {
+			t.Fatal("invalid owner anchor accepted")
+		}
 	}
 }

@@ -104,6 +104,11 @@ def server():
         return query("health", {})
 
     @srv.tool(annotations=read)
+    def coverage(chat: str) -> dict:
+        """Observed index record count and bounding timestamps for one exact authorized chat, not guaranteed history."""
+        return query("coverage", {"chat": chat})
+
+    @srv.tool(annotations=read)
     def chats(
         name: str | None = None,
         kind: str | None = None,

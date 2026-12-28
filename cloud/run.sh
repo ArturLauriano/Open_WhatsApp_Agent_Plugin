@@ -105,7 +105,7 @@ with sqlite3.connect(":memory:") as db:
 print(f"Local prerequisites OK. Authorized chats: {len(policy())}. WhatsApp not contacted.")
 PY
     ;;
-  send-approved|verify-recipient|verify-group)
+  send-approved|verify-recipient|verify-group|recover-history)
     exec flock -w 200 -E 75 "$WDM_STATE/whatsapp-connection.lock" "$bridge" "$action"
     ;;
   send-status)
@@ -124,7 +124,7 @@ PY
     exec "$py" dot_monitor.py "$@"
     ;;
   *)
-    echo "Usage: $0 init | pair-code | pair-code-setup | directory | doctor | panel-export PATH | panel-apply PATH | send-approved | send-status | verify-recipient | verify-group | download-attachment CHAT ID | gateway | cli [args ...]" >&2
+    echo "Usage: $0 init | pair-code | pair-code-setup | directory | doctor | panel-export PATH | panel-apply PATH | send-approved | send-status | verify-recipient | verify-group | recover-history | download-attachment CHAT ID | gateway | cli [args ...]" >&2
     exit 2
     ;;
 esac
