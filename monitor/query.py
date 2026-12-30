@@ -4,11 +4,13 @@ from contextlib import closing
 from datetime import date, datetime, timezone
 
 from .db import database, policy
+from .events import batch
 
 FIELDS = "chat,id,sender,timestamp,from_me,media,text,transcript,language,model"
 SCOPE = "chat IN (SELECT value FROM json_each(?))"
 OPTIONS = {
     "health": set(),
+    "events": {"since", "limit"},
     "coverage": {"chat"},
     "chats": {"kind", "name", "limit", "offset"},
     "messages": {
@@ -33,6 +35,22 @@ def number(args, key, default, minimum, maximum):
     return n
 
 
+def event_cursor(value):
+    """Parse a bounded, canonical decimal cursor without coercion."""
+    if isinstance(value, str):
+        if (
+            not 1 <= len(value) <= 19
+            or not value.isascii()
+            or not value.isdecimal()
+            or (len(value) > 1 and value.startswith("0"))
+        ):
+            raise ValueError("invalid since")
+        value = int(value)
+    if type(value) is not int or not 0 <= value <= 9223372036854775807:
+        raise ValueError("invalid since")
+    return value
+
+
 def bound(value):
     if len(value) == 10:
         dt = datetime.combine(
@@ -52,7 +70,7 @@ def execute(db, allowed, action, args):
         or args.keys() - OPTIONS[action]
     ):
         raise ValueError("unknown operation or arguments")
-    for key in args.keys() - {"limit", "offset", "radius", "audio_only"}:
+    for key in args.keys() - {"limit", "offset", "radius", "audio_only", "since"}:
         if not isinstance(args[key], str) or not 0 < len(args[key]) <= 512:
             raise ValueError(f"invalid {key}")
     if "audio_only" in args and type(args["audio_only"]) is not bool:
@@ -60,6 +78,17 @@ def execute(db, allowed, action, args):
     limit = number(args, "limit", 30, 1, 100)
     offset = number(args, "offset", 0, 0, 2**31 - 1)
     scope = json.dumps(list(allowed))
+    if action == "events":
+        since = event_cursor(args.get("since", "0"))
+        # Fetch one extra allowed event, never use a global watermark: a
+        # disallowed chat must not affect the visible cursor or has_more.
+        rows = list(batch(db, allowed, cursor=since, limit=limit + 1))
+        events = rows[:limit]
+        return {
+            "events": events,
+            "next_cursor": events[-1]["cursor"] if events else str(since),
+            "has_more": len(rows) > limit,
+        }
     if action == "health":
         h = dict(db.execute("SELECT key,value FROM health"))
         age = (

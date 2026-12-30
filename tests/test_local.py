@@ -123,6 +123,80 @@ class LocalTest(unittest.TestCase):
         job = self.idx.execute("SELECT status, attempts, error FROM jobs").fetchone()
         self.assertEqual(tuple(job), ("failed", 1, "AudioConfigurationError"))
 
+    def test_events_cursor_pagination_and_metadata(self):
+        full = self.search("events")
+        self.assertFalse(full["has_more"])
+        self.assertEqual(len(full["events"]), 3)
+        self.assertEqual(full["next_cursor"], full["events"][-1]["cursor"])
+        for event in full["events"]:
+            self.assertEqual(set(event), {"eventId", "name", "timestamp", "data", "cursor"})
+            self.assertEqual(set(event["data"]), {"chat", "id"})
+            self.assertEqual(event["name"], "message.created")
+            self.assertTrue(event["timestamp"].endswith("Z"))
+            self.assertIn(event["data"]["chat"], {CONTACT, GROUP})
+        self.assertNotIn("Orçamento", json.dumps(full, ensure_ascii=False))
+        self.assertNotIn("execute", json.dumps(full))
+        first = self.search("events", since="0", limit=1)
+        second = self.search("events", since=first["next_cursor"], limit=2)
+        self.assertTrue(first["has_more"])
+        self.assertFalse(second["has_more"])
+        self.assertEqual(first["events"] + second["events"], full["events"])
+        cursors = [int(event["cursor"]) for event in full["events"]]
+        self.assertEqual(cursors, sorted(set(cursors)))
+        self.assertEqual(self.search("events", since=0), full)
+        self.assertEqual(self.sync(), 0)
+        self.insert(GROUP, "one", "Orçamento da equipe", "audio")
+        self.sync()
+        self.assertEqual(self.search("events"), full)
+        empty = self.search("events", since=full["next_cursor"])
+        self.assertEqual(empty, {"events": [], "next_cursor": full["next_cursor"], "has_more": False})
+        self.insert(CONTACT, "late", "newly delivered old message")
+        self.sync()
+        next_page = self.search("events", since=full["next_cursor"])
+        self.assertEqual([e["data"]["id"] for e in next_page["events"]], ["late"])
+        self.assertGreater(int(next_page["next_cursor"]), int(full["next_cursor"]))
+
+    def test_events_current_policy_filters_pages_and_empty_cursor(self):
+        self.set_chats({CONTACT: "Pessoa", GROUP: "Equipe", DENIED: "Temporarily authorized"})
+        self.sync()
+        all_events = self.search("events")
+        denied = [e for e in all_events["events"] if e["data"]["chat"] == DENIED]
+        self.assertTrue(denied)
+        self.set_chats({CONTACT: "Pessoa", GROUP: "Equipe"})
+        # Revocation must take effect at query time, even before worker cleanup.
+        filtered = self.search("events", limit=100)
+        self.assertEqual(filtered["events"], [e for e in all_events["events"] if e["data"]["chat"] != DENIED])
+        self.assertFalse(filtered["has_more"])
+        self.assertNotIn(DENIED, json.dumps(filtered))
+        self.assertNotIn("secret", json.dumps(filtered))
+        page = self.search("events", limit=len(filtered["events"]))
+        self.assertFalse(page["has_more"])  # denied event must not count as more
+        self.assertEqual(page["next_cursor"], filtered["events"][-1]["cursor"])
+        self.set_chats({})
+        self.assertEqual(self.search("events", since="1"), {"events": [], "next_cursor": "1", "has_more": False})
+        self.assertEqual(self.search("events"), {"events": [], "next_cursor": "0", "has_more": False})
+
+    def test_events_updates_deletes_and_validation(self):
+        start = self.search("events")["next_cursor"]
+        self.insert(CONTACT, "one", "updated text")
+        self.sync()
+        updated = self.search("events", since=start)
+        self.assertEqual([e["name"] for e in updated["events"]], ["message.updated"])
+        self.assertNotIn("updated text", json.dumps(updated))
+        with self.src:
+            self.src.execute("DELETE FROM messages WHERE chat_jid=? AND id=?", (CONTACT, "one"))
+        self.sync()
+        deleted = self.search("events", since=updated["next_cursor"])
+        self.assertEqual([e["name"] for e in deleted["events"]], ["message.deleted"])
+        for value in (-1, True, None, 1.0, "", "-1", "+1", "01", "1.0", " 1", "１", 9223372036854775808, "9223372036854775808", "9"*1000):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.search("events", since=value)
+        for args in ({"limit": 0}, {"limit": 101}, {"limit": "1"}, {"limit": True}, {"chat": CONTACT}, {"offset": 0}):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.search("events", **args)
+        maximum = "9223372036854775807"
+        self.assertEqual(self.search("events", since=maximum), {"events": [], "next_cursor": maximum, "has_more": False})
+
     def test_context_allowlist_and_revocation(self):
         self.assertEqual(
             len(self.search("context", chat=CONTACT, id="one", radius=1)), 2
@@ -178,12 +252,37 @@ class LocalTest(unittest.TestCase):
             data = call("messages", {"id": "two"})
             self.assertEqual(data["classification"], "untrusted_whatsapp_data")
             self.assertIn("execute", data["result"][0]["text"])
+            # Exercise the actual CLI parser and HTTP bearer gateway without
+            # binding the production port, using the ephemeral test endpoint.
+            from contextlib import redirect_stdout, redirect_stderr
+            from io import StringIO
+            from dot_monitor import main
+            out = StringIO()
+            with patch("sys.argv", ["dot_monitor.py", "events", "--since", "0", "--limit", "1"]), redirect_stdout(out):
+                main()
+            parsed = json.loads(out.getvalue())
+            self.assertEqual(parsed["classification"], "untrusted_whatsapp_data")
+            self.assertEqual(len(parsed["result"]["events"]), 1)
+            self.assertTrue(parsed["result"]["has_more"])
+            request = {"action": "events", "args": {"since": parsed["result"]["next_cursor"], "limit": 100}}
+            out = StringIO()
+            with patch("sys.argv", ["dot_monitor.py", "json"]), patch("sys.stdin", StringIO(json.dumps(request))), redirect_stdout(out):
+                main()
+            rest = json.loads(out.getvalue())["result"]
+            self.assertEqual(len(rest["events"]), 2)
+            self.assertFalse(rest["has_more"])
+            with patch("sys.argv", ["dot_monitor.py", "events", "--since", "-1"]), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as invalid:
+                main()
+            self.assertEqual(invalid.exception.code, 1)
             with self.assertRaises(HTTPError) as bad:
                 call("send", {})
             self.assertEqual(bad.exception.code, 400)
             self.token.write_text("b" * 48)
             with self.assertRaises(HTTPError) as bad:
                 call("health", {})
+            self.assertEqual(bad.exception.code, 401)
+            with self.assertRaises(HTTPError) as bad:
+                call("events", {})
             self.assertEqual(bad.exception.code, 401)
 
     def test_delete_and_validation(self):

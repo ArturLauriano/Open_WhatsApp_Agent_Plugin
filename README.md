@@ -182,6 +182,7 @@ Privately transfer **only** `read.token` from the owner account to the one your 
 .\windows\install-client.ps1 -ReadTokenFile 'C:\private-transfer\read.token'
 Set-Location "$env:LOCALAPPDATA\WhatsAppDotMonitorClient"
 py -3.11 dot_monitor.py health
+py -3.11 dot_monitor.py events --since 0 --limit 30
 py -3.11 dot_monitor.py chats --kind group
 py -3.11 dot_monitor.py messages --chat 120000000000000000@g.us --keyword budget --limit 10
 py -3.11 dot_monitor.py messages --audio-only --start 2026-12-01T00:00:00-03:00 --end 2026-12-02T00:00:00-03:00
@@ -201,11 +202,18 @@ Ask your agent to check the monitor's status, find the test group, and summarize
 | `--keyword` | Searches text and transcripts using FTS5. The literal search ignores common accent and case differences. |
 | `--start`, `--end` | Inclusive start and exclusive end. Dates without times use midnight UTC. Timestamps need an offset or `Z`. Results are in UTC, newest first. |
 | `--limit`, `--offset` | Paginate chats and messages. Defaults to 30 results, with a maximum of 100 per query. New messages can change page order. |
+| `events` | Read-only local event metadata: `--since` is the last processed decimal cursor (default 0), `--limit` defaults to 30 and is capped at 100. Does not load message content. |
 | `context` | Requires both `--chat` and `--id`. Returns up to 25 neighboring messages on each side in chronological order, within the same chat. |
 | `health` | Reports connection status, heartbeat age, index status, last successful sync, and queue counts. A heartbeat 30 seconds old or older marks the connection as unknown. |
 | `json` | Reads a request such as `{"action":"messages","args":{"id":"abc"}}` from stdin. Useful for passing arguments without interpolating them into shell commands. |
 
 `from_me=1` marks a message sent from the linked account. A null transcript is not available yet. A completed transcript can be empty if the model detects no speech. `language` and `model` describe the transcription. Missing credentials, unavailability, or invalid requests give a nonzero exit code.
+
+### Incremental notification checks
+
+Use `sync --wait` first when the bridge is suspended between cycles. After a completed cycle, query `events --since CURSOR --limit 30`; the JSON equivalent is `{"action":"events","args":{"since":"0","limit":30}}`. The ordinary response envelope contains `result.events`, `result.next_cursor` (a decimal string), and `result.has_more`. Each event has only its stable `eventId`, event `name`, UTC journal `timestamp`, `data: {chat,id}`, and `cursor`. Types are `message.created`, `message.updated`, `message.deleted` and `transcript.updated`. No text, audio, transcripts or attachments are returned.
+
+Consume pages in increasing cursor order. A cursor of 0 reads the retained journal for currently authorized chats, so establish a baseline before alerting; this is not proof of the full upstream WhatsApp history. For empty results the cursor is unchanged and `has_more` is false. Persist the last successfully processed cursor and deduplicate stable event IDs; advance only after successful processing. Use the exact chat/id pair to read content when needed; deleted or unavailable messages may no longer resolve. A rebuilt index requires a new baseline. Revoked chats are excluded at query time. This is local polling via the authenticated CLI/JSON gateway, not a remote push notification or an MCP tool.
 
 ## Further documentation
 

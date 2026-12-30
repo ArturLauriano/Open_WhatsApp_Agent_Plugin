@@ -169,6 +169,7 @@ O proprietário deve entregar à conta que o agente usa, por transferência priv
 .\windows\install-client.ps1 -ReadTokenFile 'C:\transferencia-privada\read.token'
 Set-Location "$env:LOCALAPPDATA\WhatsAppDotMonitorClient"
 py -3.11 dot_monitor.py health
+py -3.11 dot_monitor.py events --since 0 --limit 30
 py -3.11 dot_monitor.py chats --kind group
 py -3.11 dot_monitor.py messages --chat 120000000000000000@g.us --keyword orçamento --limit 10
 py -3.11 dot_monitor.py messages --audio-only --start 2026-12-01T00:00:00-03:00 --end 2026-12-02T00:00:00-03:00
@@ -188,11 +189,18 @@ Para testar, peça *“Neste computador, consulte a saúde do monitor, localize 
 | `--keyword` | Frase literal buscada por tokens no FTS5 de texto e transcrição. A busca ignora diferenças usuais de acentuação e caixa. |
 | `--start`, `--end` | Início inclusivo, fim exclusivo. Datas simples são meia-noite UTC. Data e hora requerem offset ou `Z`. Resultados em UTC, do mais recente para o mais antigo. |
 | `--limit`, `--offset` | Listagem paginada de chats e mensagens. Padrão de 30, máximo de 100 por consulta. A ordem das páginas pode mudar durante a entrada de mensagens. |
+| `events` | Metadados de eventos locais, somente leitura: `--since` é o último cursor decimal processado (padrão 0), `--limit` padrão 30 e máximo 100. Não carrega conteúdo das mensagens. |
 | `context` | Exige o par `--chat` e `--id`. Até 25 vizinhas de cada lado, em ordem cronológica, dentro da mesma conversa. |
 | `health` | Conexão, idade do heartbeat, situação do índice, última gravação de sincronização e contagem da fila por estado. Heartbeat com 30 segundos ou mais torna a conexão desconhecida. |
 | `json` | Recebe `{"action":"messages","args":{"id":"abc"}}` via stdin. Adequado para automação com argumentos não confiáveis. |
 
 `from_me=1` identifica mensagem enviada pela conta vinculada em um de seus dispositivos. Uma transcrição nula ainda está indisponível. Uma transcrição concluída pode ser vazia quando o modelo não detecta fala. `language` e `model` registram como o áudio foi processado. A CLI retorna códigos de saída diferentes de zero para falta de credencial, indisponibilidade ou requisição inválida.
+
+### Checagem incremental de notificações
+
+Quando a ponte estiver suspensa entre ciclos, execute primeiro `sync --wait`. Após um ciclo concluído, consulte `events --since CURSOR --limit 30`; o equivalente JSON é `{"action":"events","args":{"since":"0","limit":30}}`. O envelope normal retorna `result.events`, `result.next_cursor` (string decimal) e `result.has_more`. Cada evento contém apenas `eventId` estável, `name` (tipo), `timestamp` UTC do diário, `data: {chat,id}` e `cursor`. Tipos: `message.created`, `message.updated`, `message.deleted` e `transcript.updated`. Não retorna texto, áudio, transcrições nem anexos.
+
+Consuma as páginas em ordem crescente de cursor. O cursor 0 percorre o diário retido das conversas autorizadas; estabeleça uma linha de base antes de alertar. Isso não comprova o histórico completo do WhatsApp. Resultado vazio mantém o cursor e informa `has_more=false`. Persista apenas o cursor efetivamente processado e deduplique pelo `eventId` estável; avance só após processamento bem-sucedido. Consulte conteúdo pelo par exato chat/id somente quando necessário; mensagens excluídas ou indisponíveis podem não ser encontradas. Se o índice for reconstruído, estabeleça nova linha de base. Conversas revogadas são excluídas na própria consulta. É polling local autenticado pela CLI/JSON, não notificação push remota nem ferramenta MCP.
 
 ## Operação, integrações e referência
 

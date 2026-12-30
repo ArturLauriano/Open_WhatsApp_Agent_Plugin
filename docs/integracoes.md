@@ -35,3 +35,6 @@ docker compose --profile mcp up -d --build mcp
 
 No Windows nativo, instale `requirements-mcp.txt` no venv privado, configure as mesmas variáveis no ambiente do serviço e execute `& $runner -Service mcp`. Para persistência, registre a tarefa `mcp`. Coloque o endpoint e o caminho de descoberta `/.well-known/oauth-protected-resource/mcp` atrás de HTTPS, encaminhando para `127.0.0.1:8791` e preservando o host público. Um túnel compatível também precisa preservar descoberta, audiência e autenticação. Teste com cliente MCP autenticado antes de conectar o ChatGPT. A conta e o workspace determinam a disponibilidade de servidores personalizados. [Conexão e verificação no ChatGPT](https://developers.openai.com/plugins/deploy/connect-chatgpt)
 
+## Polling local de eventos
+
+O diário transacional do índice é consultável em polling local autenticado por `python dot_monitor.py events --since CURSOR --limit 30`. A consulta retorna `result.events`, `result.next_cursor` (string decimal) e `result.has_more` sem carregar conteúdo de mensagens. Cursor inicial 0 percorre o diário retido; avance após processar cada página. Eventos vazios não avançam o cursor. A autorização atual é aplicada em cada consulta. Não é ferramenta MCP nem entrega remota. Consulte o [guia de consultas](../README.pt-BR.md#checagem-incremental-de-notificações).

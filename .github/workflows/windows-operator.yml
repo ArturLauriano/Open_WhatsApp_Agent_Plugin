@@ -14,6 +14,11 @@ jobs:
         with:
           go-version-file: bridge/go.mod
           cache-dependency-path: bridge/go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Test authenticated local query and event pagination
+        run: python -m unittest discover -s tests -p test_local.py -v
       - name: Compile and test shared bridge
         working-directory: bridge
         run: go test ./...
