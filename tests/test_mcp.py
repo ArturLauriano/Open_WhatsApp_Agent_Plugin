@@ -103,6 +103,9 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                                 await asyncio.sleep(0.02)
                         url = f"http://127.0.0.1:{port}/mcp"
                         async with httpx.AsyncClient(trust_env=False) as client:
+                            metadata = await client.get(f"http://127.0.0.1:{port}/.well-known/oauth-protected-resource/mcp")
+                            self.assertEqual(metadata.status_code, 200)
+                            self.assertEqual(metadata.json()["scopes_supported"], ["whatsapp.read"])
                             resp = await client.post(url)
                             self.assertEqual(resp.status_code, 401)
                             self.assertIn(
