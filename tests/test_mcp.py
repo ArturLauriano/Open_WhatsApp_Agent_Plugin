@@ -17,6 +17,12 @@ from monitor.db import database, initialize
 @unittest.skipUnless(importlib.util.find_spec("mcp"), "install requirements-mcp.txt")
 class MCPTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_http_session_and_oauth(self):
+        await self.exercise_http(False)
+
+    async def test_opt_in_send_scope_with_generic_mcp_client(self):
+        await self.exercise_http(True)
+
+    async def exercise_http(self, enable_send):
         import httpx
         import jwt
         import uvicorn
@@ -49,6 +55,8 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                     serialization.PublicFormat.SubjectPublicKeyInfo,
                 )
             )
+            draft_dir = folder / "drafts"
+            draft_dir.mkdir(mode=0o700)
             allow = folder / "policy.json"
             allow.write_text('{"123@g.us":"Equipe"}')
             with patch.dict(
@@ -60,6 +68,8 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                     "MCP_RESOURCE": resource,
                     "OAUTH_ISSUER": issuer,
                     "OAUTH_OWNER_SUB": "owner",
+                    "MCP_ALLOW_SEND": "1" if enable_send else "0",
+                    "MCP_SEND_DIR": str(draft_dir),
                 },
             ):
                 with closing(database()) as db:
@@ -103,6 +113,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                                 token(aud="other"),
                                 token(iss="other"),
                                 token(scope="other"),
+                                token(scope="whatsapp.send"),
                                 token(exp=0),
                             ):
                                 resp = await client.post(
@@ -118,10 +129,11 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                                     tools = (await session.list_tools()).tools
                                     self.assertEqual(
                                         {t.name for t in tools},
-                                        {"health", "messages", "context", "chats", "coverage"},
+                                        {"health", "messages", "context", "chats", "coverage"}
+                                        | ({"prepare_send", "send_status"} if enable_send else set()),
                                     )
                                     self.assertTrue(
-                                        all(t.annotations.readOnlyHint for t in tools)
+                                        all(t.annotations.readOnlyHint for t in tools if t.name != "prepare_send")
                                     )
                                     reply = await session.call_tool("coverage", {"chat":"123@g.us"})
                                     self.assertFalse(reply.isError)
@@ -144,6 +156,54 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                                         "messages", {"chat": "999@g.us", "id": "fixture-denied"}
                                     )
                                     self.assertNotIn("Mensagem fora do escopo", reply.content[0].text)
+                                    if enable_send:
+                                        reply = await session.call_tool("prepare_send", {"request_id": "1"*32, "phone": "15550000001", "text": "Synthetic draft"})
+                                        self.assertTrue(reply.isError)
+                                        reply = await session.call_tool("send_status", {"request_id": "1"*32})
+                                        self.assertTrue(reply.isError)
+                            client.headers["Authorization"] = "Bearer " + token(scope="whatsapp.read whatsapp.send")
+                            async with streamable_http_client(url,http_client=client) as (read,write,_):
+                                async with ClientSession(read,write) as session:
+                                    await session.initialize()
+                                    if not enable_send:
+                                        self.assertNotIn("prepare_send", {t.name for t in (await session.list_tools()).tools})
+                                    else:
+                                        import base64, json
+                                        args = {"request_id":"2"*32,"phone":"15550000001","text":"Synthetic draft"}
+                                        reply = await session.call_tool("prepare_send", args)
+                                        self.assertFalse(reply.isError, reply.content)
+                                        data = json.loads(reply.content[0].text)
+                                        self.assertEqual(data["request_id"],args["request_id"])
+                                        self.assertNotIn("Synthetic draft", reply.content[0].text)
+                                        replay = await session.call_tool("prepare_send", args)
+                                        self.assertFalse(replay.isError)
+                                        self.assertEqual(json.loads(replay.content[0].text), data)
+                                        changed = await session.call_tool("prepare_send",{**args,"text":"different"})
+                                        self.assertTrue(changed.isError)
+                                        status = await session.call_tool("send_status",{"request_id":args["request_id"]})
+                                        self.assertFalse(status.isError)
+                                        self.assertEqual(json.loads(status.content[0].text),data)
+                                        attachment_args = {**args,"request_id":"3"*32,"attachment_name":"fixture.pdf","attachment_base64":base64.b64encode(b"%PDF-1.4 synthetic document").decode(),"attachment_mode":"document"}
+                                        attachment = await session.call_tool("prepare_send",attachment_args)
+                                        self.assertFalse(attachment.isError,attachment.content)
+                                        invalid = await session.call_tool("prepare_send",{**attachment_args,"request_id":"4"*32,"attachment_name":"../fixture.pdf"})
+                                        self.assertTrue(invalid.isError)
+                                        self.assertNotIn("submit_send",{t.name for t in (await session.list_tools()).tools})
+                                        from monitor.mcp_send import owner_send, SendStore
+                                        mock_calls = []
+                                        def synthetic_transport(encoded):
+                                            mock_calls.append(json.loads(encoded))
+                                            return {"status":"accepted_by_whatsapp"}
+                                        store = SendStore(draft_dir)
+                                        self.assertEqual(mock_calls, [])
+                                        owner_send(store,args["request_id"],draft_dir,synthetic_transport,
+                                            confirm=lambda prompt: prompt.split("type ")[-1].strip(),
+                                            output=lambda _: None)
+                                        status = await session.call_tool("send_status",{"request_id":args["request_id"]})
+                                        self.assertEqual(json.loads(status.content[0].text)["status"],"accepted_by_whatsapp")
+                                        self.assertEqual(mock_calls,[{"approval_id":"mcp_"+args["request_id"],"phone":args["phone"],"text":args["text"]}])
+
+
                     finally:
                         app.should_exit = True
                         await task

@@ -221,6 +221,8 @@ Consume pages in increasing cursor order. A cursor of 0 reads the retained journ
 - [Docker Compose and read-only MCP with OAuth](docs/integracoes.md)
 - [Monitor skill and usage guide](skills/whatsapp-dot-monitor/SKILL.md)
 
+Experimental optional MCP draft preparation for text and bounded attachments is available in development on POSIX only, with explicit OAuth send scope and a separate local owner confirmation before the existing operator dispatch. Read-only remains the default; see [MCP integration and local approval](docs/integracoes.md#mcp-envio-opcional-com-confirmação-local-desenvolvimento).
+
 ## Tests
 
 From the repo root, run the Python and Go suites. Install the optional dependencies to exercise the MCP client. The suite uses fictional chat IDs, temporary files, ephemeral keys, and local HTTP.
