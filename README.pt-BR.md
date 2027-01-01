@@ -208,6 +208,8 @@ Consuma as páginas em ordem crescente de cursor. O cursor 0 percorre o diário 
 - [Docker Compose e MCP de leitura com OAuth](docs/integracoes.md)
 - [Skill de consulta para o Dot](skills/whatsapp-dot-monitor/SKILL.md)
 
+A preparação experimental de envios MCP (texto e anexos limitados) é opcional em POSIX, com escopo OAuth de envio explícito e confirmação independente no terminal local do proprietário. Somente leitura continua padrão; consulte [integração MCP e confirmação local](docs/integracoes.md#mcp-envio-opcional-com-confirmação-local-desenvolvimento).
+
 ## Testes
 
 Na raiz, a suíte local básica usa a biblioteca padrão. Para incluir o cliente MCP real, instale as dependências opcionais em um ambiente virtual. A suíte usa JIDs fictícios, arquivos temporários, chaves efêmeras e HTTP em loopback.

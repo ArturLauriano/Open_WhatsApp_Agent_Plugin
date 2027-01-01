@@ -38,3 +38,26 @@ No Windows nativo, instale `requirements-mcp.txt` no venv privado, configure as 
 ## Polling local de eventos
 
 O diário transacional do índice é consultável em polling local autenticado por `python dot_monitor.py events --since CURSOR --limit 30`. A consulta retorna `result.events`, `result.next_cursor` (string decimal) e `result.has_more` sem carregar conteúdo de mensagens. Cursor inicial 0 percorre o diário retido; avance após processar cada página. Eventos vazios não avançam o cursor. A autorização atual é aplicada em cada consulta. Não é ferramenta MCP nem entrega remota. Consulte o [guia de consultas](../README.pt-BR.md#checagem-incremental-de-notificações).
+
+
+## MCP: envio opcional com confirmação local (desenvolvimento)
+
+Por padrão, o MCP permanece somente leitura. A variante experimental de execução nativa POSIX (Linux) permite optar por leitura + preparação de envio. O emissor OAuth externo deve apresentar consentimento explícito do proprietário e emitir tokens RS256 com `whatsapp.read` e, somente para clientes de envio consentidos, `whatsapp.send`. O servidor não é emissor OAuth, não cria tokens e não concede escopo adicional. O SDK MCP 1.30.0 usa os mesmos escopos obrigatórios no middleware e nos metadados do recurso protegido; por isso os metadados anunciam apenas `whatsapp.read`. Para a escolha leitura + envio, configure explicitamente o cliente e o emissor para solicitar os dois escopos; não há negociação automática de escopo adicional nem garantia de que um cliente ofereça essa configuração. Um token de envio ainda precisa de `whatsapp.read`. Um token somente leitura não consegue preparar ou consultar rascunhos de envio, mesmo se as ferramentas estiverem visíveis no catálogo quando o operador habilita o recurso.
+
+No ambiente privado do proprietário, crie um diretório absoluto, sem symlinks, com modo 0700. Defina `MCP_ALLOW_SEND=1` e `MCP_SEND_DIR` para esse diretório ao iniciar o servidor MCP nativo com as dependências existentes. `MCP_ALLOW_SEND=0` (padrão) não anuncia as ferramentas de envio. O recurso não foi habilitado no Compose nem no Windows; a revisão local é POSIX. Mantenha o servidor atrás de HTTPS conforme o fluxo anterior. Não exponha o executor proprietário nem o terminal de aprovação a agentes remotos.
+
+Ferramentas experimentais:
+- `prepare_send(request_id, phone, text, attachment_name?, attachment_base64?, attachment_mode?)`: ID aleatório de 32 caracteres hex minúsculos gerado pelo cliente, número internacional completo (somente dígitos), texto/legenda UTF-8 de até 4096 bytes. Anexo opcional documento ou foto (`document` / `photo`), bytes base64 de até 8 MiB, nome simples, sem caminho ou URL. Foto deve ser JPEG, PNG ou WebP. Grupos não são suportados neste fluxo. Não envia; retorna `pending_owner_approval`, ID, prazo de validade de 15 minutos e hash do conteúdo canônico. O mesmo ID com o mesmo conteúdo é idempotente, alteração é rejeitada. Limite de oito pendências e diário finito.
+- `send_status(request_id)`: apenas ID, estado, validade e hash. Nunca devolve texto ou anexo. Estados `pending_owner_approval`, `expired`, `attempt_unknown` e `accepted_by_whatsapp`. Este último significa aceite do servidor, não entrega/leitura. Não existe ferramenta de aprovação ou execução remota.
+
+Somente o proprietário, em terminal local interativo, revisa destino, texto integral JSON escapado e hash. Se houver anexo, inspecione os bytes exatos em um visualizador seguro, sem executá-los. No mesmo ambiente privado (inclusive `WDM_STATE` da instalação autorizada), execute:
+
+```bash
+python -m monitor.mcp_send approve REQUEST_ID
+```
+
+O programa exige digitação da confirmação exata mostrada, revalida integridade e validade, reserva um único envio e chama o modo do operador existente. Em caso de resultado incerto, **não envie novamente nem gere outro ID para a mesma mensagem**; o operador consulta o diário de envio original. Se a resposta não foi confirmada, mantém `attempt_unknown`. Uma aprovação no chat do agente, um ID inventado ou um token OAuth não autoriza envio. O limite de confiança é a identidade do sistema operacional: não conceda conta do proprietário, acesso a disco, ferramentas de shell ou terminal do operador a agentes remotos. Um PTY acessível ao próprio agente não é um canal humano independente. Revogar o escopo e desligar o recurso bloqueia novas consultas remotas; não expõe nenhuma rotina de envio por HTTP.
+
+Rascunhos e anexos temporários ficam no diretório proprietário protegido; a limpeza dos expirados ocorre na próxima consulta/operação. Hashes e estados preservam o histórico de IDs para impedir repetição. Proteja backups/disco; não publique rascunhos, arquivos temporários, credenciais nem estados. Não há notificações push ou acordar o agente nesta implementação. O comando de eventos local existente continua separado.
+
+Esta implementação foi desenvolvida e testada com cliente MCP Python SDK genérico e fixture sintética; integrações específicas de outros produtos, emissor OAuth real, produção e WhatsApp real não foram validados.
